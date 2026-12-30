@@ -91,6 +91,7 @@ class Vigilante:
         f = self.cfg["fuentes"]
         hallazgos: list[Hallazgo] = []
         info_ramas = {}
+        fallos: list[str] = []          # el panel avisa de que el análisis quedó incompleto
         if f.get("nvd"):
             nvd = fuentes.NVD(self.cache, f.get("nvd_api_key", ""))
             for c in comps:
@@ -99,11 +100,13 @@ class Vigilante:
                         hallazgos += nvd.buscar(c)
                     except Exception as e:  # noqa: BLE001
                         log.error("NVD falló para %s: %s", c.clave, e)
+                        fallos.append(f"NVD ({c.nombre} {c.version})")
         if f.get("osv"):
             try:
                 hallazgos += fuentes.OSV(self.cache).buscar(comps)
             except Exception as e:  # noqa: BLE001
                 log.error("OSV falló: %s", e)
+                fallos.append("OSV (dependencias)")
         if f.get("fin_de_soporte"):
             for c in comps:
                 if c.tipo == "runtime":
@@ -113,6 +116,7 @@ class Vigilante:
                     if h:
                         hallazgos.append(h)
         self.estado["info_ramas"] = info_ramas
+        self.estado["fallos_fuentes"] = list(dict.fromkeys(fallos))
 
         cves = [x for h in hallazgos for x in [h.id] + h.alias if x.startswith("CVE-")]
         kev = fuentes.cargar_kev(self.cache) if f.get("kev") else set()
