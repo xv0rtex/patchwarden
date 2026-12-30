@@ -422,22 +422,27 @@ servidor se detecta exactamente lo mismo, no se repite: el siguiente ciclo esper
 los estados se muestran con iconos SVG y texto, nunca solo con color):
 
 - **Desplegable de apps** (cuando hay más de una): cada proyecto de docker compose es una app. El
-  selector filtra todas las páginas (resumen, vulnerabilidades, componentes y correcciones), recuerda
-  la elección y muestra, por app, vulnerabilidades, críticas y correcciones pendientes. En «todas» el
-  resumen incluye una tarjeta por app. Cada plan de corrección es de una app, con su carpeta de
+  selector filtra todas las páginas (vista general, vulnerabilidades, componentes y correcciones), recuerda
+  la elección y muestra, por app, vulnerabilidades, críticas y correcciones pendientes. En «todas» la
+  vista general incluye una tabla con todas las webs. Cada plan de corrección es de una app, con su carpeta de
   proyecto y su comprobación de salud; sin código montado de una app no se prepara plan. El modo
   mantenimiento es global del servidor.
-- **Resumen**: cifras clave, gráfico de vulnerabilidades por componente y gravedad (con detalle
-  al pasar el ratón), estado de la web, ramas sin soporte, correcciones pendientes y lo más urgente.
+- **Vista general**: el titular dice cuántas actualizaciones corrigen cuántas vulnerabilidades. Debajo, las
+  webs como **mapa** (un bloque por componente, con el color de su peor fallo) o como **tabla**, y la cola de
+  actualizaciones por urgencia: explotadas, críticas, altas y el resto. Pulsar una web filtra la cola. Si NVD
+  u OSV no respondieron en el último análisis, se avisa arriba de que está incompleto.
+  La versión sugerida es la más baja de las que más fallos corrigen (`Panel._mejor_version`, con el mismo
+  criterio que `compatibilidad.no_cubiertos`); si ya hay un plan abierto, se muestra la versión del plan.
 - **Vulnerabilidades**: tabla con búsqueda, filtros por gravedad y «solo explotadas», EPSS como
-  barra y paginación.
+  barra y paginación. Con una web elegida es su **detalle**: componentes a la izquierda y, a la derecha, la
+  ficha del elegido con lo que corrige actualizar y sus vulnerabilidades.
 - **Componentes**: versión, origen de la detección, soporte de la rama y distribución de gravedad.
 - **Correcciones** y **detalle de cada plan**:
   - etapas del plan (análisis, verificación, tu decisión, aplicación) y barra de decisión fija;
   - cada cambio con su justificación, su compatibilidad, el diff coloreado y sus botones de
     aprobar y rechazar;
   - la verificación paso a paso, el registro de auditoría y diálogos de confirmación antes de
-    aplicar, revertir o rechazar todo.
+    aplicar, revertir o rechazar todo, con el resumen de cambios, ficheros y copia de seguridad.
 - **Mantenimiento**: activar y desactivar con confirmación.
 - Página pública de mantenimiento rediseñada.
 

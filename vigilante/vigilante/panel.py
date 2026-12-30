@@ -21,7 +21,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import api_agente, claude, consumo, panel_ajustes
+from . import api_agente, claude, compatibilidad, consumo, panel_ajustes
 from . import vista as V
 from .ajustes import Ajustes, ErrorAjuste
 from .equipos_remotos import ErrorEquipo
@@ -50,6 +50,14 @@ def _hora(iso: str | None) -> str:
         return d.strftime("%d/%m %H:%M")
     except (TypeError, ValueError):
         return iso or "—"
+
+
+def _dia(iso) -> str:
+    """'2026-04-30' -> '30/04/2026'."""
+    try:
+        return dt.date.fromisoformat(str(iso)).strftime("%d/%m/%Y")
+    except ValueError:
+        return str(iso or "—")
 
 
 def estado_verificacion_cambio(plan, c) -> tuple[str, str]:
@@ -168,7 +176,7 @@ class Panel:
         if len(apps) > 1 and not activo.startswith("/ajustes"):
             sel = ctx.get("app", "")
             ops = f'<option value="">Todas las apps ({len(apps)})</option>' + "".join(
-                f'<option value="{E(a, quote=True)}"{" selected" if a == sel else ""}>{E(a)} · {d["vulns"]} vuln.'
+                f'<option value="{E(a, quote=True)}"{" selected" if a == sel else ""}>{E(a)}: {d["vulns"]} vuln.'
                 f'{(", " + str(d["crit"]) + " críticas") if d["crit"] else ""}</option>' for a, d in apps.items())
             selector = f'<label class="sel"><span>App</span><select id="sel-app" aria-label="App">{ops}</select></label>'
         aviso = self.cfg.get("banner") or ""
@@ -179,20 +187,21 @@ class Panel:
                         toast=ctx.get("msg", ""), badges={"/correcciones": pendientes_n,
                                                           "/vulnerabilidades": criticas},
                         extra_nav=extra_nav, dialogo_token=False, selector=selector,
-                        usuario=ctx.get("usuario", ""), **kw)
+                        usuario=ctx.get("usuario", ""),
+                        ocupado="Análisis en marcha" if self.v.en_curso else "", **kw)
         return con_csrf(html, ctx.get("csrf", ""))
 
-    def _form_resolver(self, campos: str, texto: str, etiqueta: str, consulta: dict, tamano_pequeno=True) -> str:
+    def _form_resolver(self, campos: str, texto: str, etiqueta: str, consulta: dict, tipo: str = "fila",
+                       resumen: list | None = None) -> str:
         """Formulario con ventana de confirmación: el usuario inicia EXPLÍCITAMENTE la resolución con Claude."""
-        pequeno = 'style="padding:4px 12px"' if tamano_pequeno else ""
         aviso = (" Se enviarán a Anthropic, a través de Claude Code, las vulnerabilidades y los ficheros de despliegue del "
                  "proyecto (nunca los .env ni los datos de la app), y consume uso de tu plan de Claude. Claude solo "
                  "propone: no se modificará nada hasta que apruebes cada cambio.")
         # data-claude: el diálogo muestra la elección de modelo/razonamiento y pide la estimación al abrirse
         return (f'<form method="post" action="/api/claude/resolver" data-confirmar="{E(texto + aviso, quote=True)}" '
                 f'data-titulo="Corregir con Claude" data-boton="Sí, corregir con Claude" '
-                f'data-claude="{E(urllib.parse.urlencode(consulta), quote=True)}">{campos}'
-                f'{V.boton(etiqueta, "secundario", "robot", attrs=pequeno)}</form>')
+                f'data-claude="{E(urllib.parse.urlencode(consulta), quote=True)}"{V.resumen_dialogo(resumen or [])}>{campos}'
+                f'{V.boton(etiqueta, tipo, "robot")}</form>')
 
     def estimacion(self, q: dict) -> dict:
         """Para el diálogo de «Corregir con Claude»: estimaciones por modelo y razonamiento + estado del plan."""
@@ -210,40 +219,91 @@ class Panel:
                 "medido": _hora(dt.datetime.fromtimestamp(lim["fecha"]).isoformat(timespec="seconds"))
                 if lim.get("fecha") else ""}
 
-    def _celda_resolver(self, c: dict) -> str:
+    def _celda_resolver(self, c: dict, tipo: str = "fila") -> str:
+        """Lo que se puede hacer con un componente: pedir la corrección, ver su plan o por qué no se puede."""
         estado, dato = self.v.gestor.estado_resolver(c)
         if estado == "plan":
-            return f'<a href="/plan/{E(dato)}">Ver el plan</a>'
+            if tipo == "fila":
+                return f'<a href="/plan/{E(dato)}">Ver el plan</a>'
+            plan = self.v.gestor.planes.obtener(dato) or {}
+            if plan.get("estado") in TRANSITORIOS:
+                return V.boton("Claude está en ello", "secundario", "reloj", href=f"/plan/{dato}")
+            return V.boton("Revisar el plan", tipo, "llave", href=f"/plan/{dato}")
         if estado == "disponible":
             return self._form_resolver(f'<input type="hidden" name="clave" value="{E(c["clave"], quote=True)}">',
-                                       f"Claude preparará una corrección para {c['nombre']} {c['version']}"
-                                       f"{self._resumen_cambio(c)}.", "Corregir con Claude", {"clave": c["clave"]})
+                                       f"Claude preparará una corrección para {c['nombre']} {c['version']}.",
+                                       "Corregir con Claude", {"clave": c["clave"]}, tipo, self._resumen_cambio(c))
         return f'<span class="muted peq">{E(dato) if estado != "sin_vulns" else "—"}</span>'
 
-    def _resumen_cambio(self, c: dict) -> str:
-        """' (3 vulnerabilidades: 1 crítica, 2 altas; versiones con fix: 8.1.29)' para el diálogo de confirmación."""
+    def _resumen_cambio(self, c: dict) -> list:
+        """Resumen del diálogo de confirmación: componente, vulnerabilidades por gravedad y versión con fix."""
         hs = [h for h in self.v.estado.get("hallazgos", {}).values() if h["componente"] == c["clave"]]
-        if not hs:
-            return ""
-        partes = [f"{n} {V.NOMBRE_SEV[s].lower()}" for s, _ in V.SEVERIDADES
-                  for n in [sum(1 for h in hs if h["severidad"] == s)] if n]
-        fix = {v for h in hs for v in (h.get("corregido_en") or []) if v[:1].isdigit()}
-        texto = f" ({len(hs)} vulnerabilidad(es): {', '.join(partes)}"
-        if not fix:
-            return texto + ")"
-        mayor = max(fix, key=functools.cmp_to_key(comparar))
-        return texto + f"; la versión con fix más alta es la {mayor})"
+        destino, corrige = self._mejor_version(hs)
+        return [("App", c.get("app") or ""), ("Componente", f"{c['nombre']} {c['version']}", "mono"),
+                ("Vulnerabilidades", self._por_gravedad(hs)), ("Sugerida", destino or "", "mono"),
+                ("Corregiría", f"{corrige} de {len(hs)}. Claude puede elegir otra versión" if destino else "")]
+
+    # ------------------------------------------------------------------ qué arregla cada actualización
+    @staticmethod
+    def _corrige(hs: list, version: str) -> int:
+        """Cuántas de esas vulnerabilidades corrige subir a esa versión (mismo criterio que los planes)."""
+        con_fix = [h for h in hs if any(f[:1].isdigit() for f in h.get("corregido_en") or [])]
+        return len(con_fix) - len(compatibilidad.no_cubiertos(con_fix, version))
+
+    def _mejor_version(self, hs: list) -> tuple[str | None, int]:
+        """(versión, cuántas corrige): la más baja de las que más vulnerabilidades corrigen."""
+        versiones = sorted({f for h in hs for f in h.get("corregido_en") or [] if f[:1].isdigit()},
+                           key=functools.cmp_to_key(comparar))
+        mejor, n = None, 0
+        for v in versiones:
+            k = self._corrige(hs, v)
+            if k > n:
+                mejor, n = v, k
+        return mejor, n
+
+    def _actualizaciones(self, hs: list, comps: list) -> list[dict]:
+        """Una por componente con vulnerabilidades, de más a menos urgente."""
+        ramas = self.v.estado.get("info_ramas", {})
+        por_clave = {c["clave"]: c for c in comps}
+        grupos: dict[str, list] = {}
+        for h in hs:
+            if h["componente"] in por_clave:
+                grupos.setdefault(h["componente"], []).append(h)
+        out = []
+        for clave, vs in grupos.items():
+            cuenta = {s: sum(1 for h in vs if h["severidad"] == s) for s in ORDEN_SEVERIDAD}
+            destino, corrige = self._mejor_version(vs)
+            abierto = self.v.gestor.planes.abierto_para(clave)
+            objetivo = ((abierto or {}).get("analisis") or {}).get("version_objetivo") or ""
+            if objetivo[:1].isdigit():          # si ya hay un plan, manda la versión que propone
+                destino, corrige = objetivo, self._corrige(vs, objetivo)
+            out.append({"c": por_clave[clave], "hs": vs, "n": len(vs), "cuenta": cuenta, "destino": destino, "corrige": corrige,
+                        "sin_fix": sum(1 for h in vs if not h.get("corregido_en")), "kev": sum(1 for h in vs if h.get("kev")),
+                        "peor": max(vs, key=lambda h: ORDEN_SEVERIDAD[h["severidad"]])["severidad"],
+                        "rama": ramas.get(clave) or {}})
+        out.sort(key=lambda a: (-ORDEN_SEVERIDAD[a["peor"]], -a["kev"], *(-a["cuenta"][s] for s, _ in V.SEVERIDADES),
+                                a["c"]["nombre"], a["c"].get("app") or ""))
+        return out
+
+    @staticmethod
+    def _por_gravedad(hs: list) -> str:
+        """'2 críticas, 5 altas'."""
+        cuenta = [(sum(1 for h in hs if h["severidad"] == s), n.lower()) for s, n in V.SEVERIDADES]
+        return ", ".join(V.cuantos(n, t) for n, t in cuenta if n)
 
     def _boton_resolver_app(self, ctx) -> str:
         app = ctx.get("app", "")
         if not app:
             return ""
-        n = len(self.v.gestor.candidatos_app(app))
+        candidatos = self.v.gestor.candidatos_app(app)
+        n = len(candidatos)
         if not n:
             return ""
         return self._form_resolver(f'<input type="hidden" name="app" value="{E(app, quote=True)}">',
-                                   f"Claude preparará correcciones para {n} componente(s) de {app} con vulnerabilidades "
-                                   "importantes (una por componente).", f"Corregir {app} con Claude", {"app": app}, False)
+                                   f"Claude preparará una corrección por cada componente de {app} con vulnerabilidades "
+                                   f"importantes ({n} en total).", f"Corregir {app} con Claude", {"app": app}, "primario",
+                                   [("App", app), ("Componentes", [f"{c['nombre']} {c['version']}" for c in candidatos],
+                                                   "mono")])
 
     def _boton_analizar(self):
         en_curso = self.v.en_curso
@@ -251,117 +311,210 @@ class Panel:
                 f'{V.boton("Analizando…" if en_curso else "Analizar ahora", "secundario", "refrescar", attrs="disabled" if en_curso else "")}'
                 f'</form>')
 
-    def _subtitulo(self):
+    def _analizado(self) -> str:
         ciclo = (self.v.estado.get("ciclos") or [{}])[0]
-        m = self.v.mant.info()
-        estado = "en mantenimiento" if m["activo"] else "en línea"
-        return (f"Último análisis {E(_hora(ciclo.get('fin')))} · web {estado} · "
-                f"fuentes NVD, OSV.dev, CISA KEV, EPSS y endoflife.date")
+        estado = V.pill("Web en mantenimiento", "mal") if self.v.mant.activo() else V.pill("Web en línea", "ok")
+        return f'{estado}<span class="muted">Analizado el {E(_hora(ciclo.get("fin")))}</span>' if ciclo else estado
 
-    # ------------------------------------------------------------------ resumen
-    def inicio(self, ctx):
-        est = self.v.estado
-        hs, comps, planes = self._datos(ctx)
-        apps = self._resumen_apps()
-        pend = [p for p in planes if p["estado"] == "pendiente_aprobacion"]
-        criticas = [h for h in hs if h["critico"]]
-        kev = [h for h in hs if h.get("kev")]
-        sin_soporte = [c for c in comps if (est.get("info_ramas", {}).get(c["clave"]) or {}).get("sin_soporte")]
+    def _aviso_fuentes(self) -> str:
+        """Si una fuente falló en el último análisis, un «al día» podría ser falso: se dice arriba del todo."""
+        fallos = self.v.estado.get("fallos_fuentes") or []
+        if not fallos:
+            return ""
+        return (f'<div class="banner banner-mal" role="alert">{V.icono("alerta", 20)}<div><b>El último análisis está '
+                f'incompleto</b><p>No respondieron: {E("; ".join(fallos))}. Puede haber vulnerabilidades que no salen '
+                f'aquí.</p></div>{self._boton_analizar()}</div>')
 
-        partes = []
-        if pend:
-            n_c = sum(len(p["cambios"]) for p in pend)
-            partes.append(f'''<div class="banner banner-info">{V.icono("llave", 22)}<div><b>{len(pend)} corrección(es) esperan
-tu decisión</b><p>Claude ha preparado {n_c} cambio(s) y se han verificado en una copia. No se aplicará nada hasta que lo apruebes.</p></div>
-{V.boton("Revisar correcciones", "primario", "flecha", href="/correcciones")}</div>''')
-        if self.v.mant.activo():
-            partes.append(f'''<div class="banner banner-mal">{V.icono("power", 22)}<div><b>La web está en modo mantenimiento</b>
-<p>{E(self.v.mant.info().get("motivo", ""))}</p></div>{V.boton("Gestionar", "secundario", href="/mantenimiento")}</div>''')
-
-        k_vulns = V.kpi("Vulnerabilidades activas", len(hs), f"en {len({h['componente'] for h in hs})} componentes",
-                        clave="vulns")
-        k_pend = V.kpi("Correcciones pendientes", len(pend), "esperan tu aprobación", "acc" if pend else "ok",
-                       href="/correcciones", clave="pend")
-        if ctx.get("app"):
-            d = self._datos_web(ctx["app"])
-            kpis = [k_vulns,
-                    V.kpi("Críticas", len(criticas), "CVSS ≥ 9, explotadas o EPSS alto", "crit" if criticas else "ok",
-                          href=self._url_filtro("CRITICA", ctx), clave="crit"),
-                    V.kpi("Explotadas activamente", len(kev), "catálogo CISA KEV", "crit" if kev else "ok", clave="kev"),
-                    V.kpi("Componentes desactualizados", len(d["desact"]), f"de {len(comps)} vigilados",
-                          "alta" if d["desact"] else "ok", href="/componentes", clave="desact"),
-                    k_pend]
+    # ------------------------------------------------------------------ vista general
+    def _titular(self, hs: list, acts: list) -> tuple[str, str]:
+        """(titular, frase de apoyo): qué hay que hacer, no solo cuánto hay."""
+        incompleto = bool(self.v.estado.get("fallos_fuentes"))
+        utiles = [a for a in acts if a["corrige"]]
+        corrige, n = sum(a["corrige"] for a in utiles), len(hs)
+        if not self.v.estado.get("ciclos") and not hs:
+            return "Todavía no hay ningún análisis", "Lanza el primero para ver qué versiones usas y qué hay que actualizar."
+        if not hs:
+            return (("Sin vulnerabilidades conocidas, pero falta información", "No han respondido todas las fuentes.") if incompleto
+                    else ("Todo al día", "No hay vulnerabilidades conocidas en lo que tienes desplegado."))
+        total = V.cuantos(n, "vulnerabilidad", "vulnerabilidades")
+        if not utiles:
+            return f"{total}, ninguna con arreglo publicado", "Valora el modo mantenimiento si alguna te afecta de verdad."
+        verbo = "corrige" if len(utiles) == 1 else "corrigen"
+        cuales = (f"tus {n} vulnerabilidades" if corrige == n and n > 1 else "tu única vulnerabilidad" if n == 1
+                  else f"{corrige} de tus {n} vulnerabilidades")
+        urg, crit = sum(1 for a in acts if a["kev"]), sum(1 for a in acts if a["peor"] == "CRITICA")
+        if urg:
+            apoyo = ("Empieza por la urgente: tiene" if urg == 1 else f"Empieza por las {urg} urgentes: tienen") + " fallos que ya se están explotando."
+        elif crit:
+            apoyo = f"Ninguna se está explotando ahora. Empieza por {'la crítica' if crit == 1 else f'las {crit} críticas'}."
         else:
-            datos = {a: self._datos_web(a) for a in apps}
-            con_crit = sum(1 for d in datos.values() if d["cuenta"]["CRITICA"])
-            con_alta = sum(1 for d in datos.values() if d["cuenta"]["ALTA"])
-            desact = sum(1 for d in datos.values() if d["desact"])
-            kpis = [V.kpi("Webs vigiladas", len(apps), f"{len(comps)} componentes en total", clave="webs"),
-                    V.kpi("Con vulnerabilidades críticas", con_crit, f"{len(criticas)} críticas en total",
-                          "crit" if con_crit else "ok", clave="webs-crit"),
-                    V.kpi("Con vulnerabilidades altas", con_alta, "CVSS 7 a 8,9", "alta" if con_alta else "ok",
-                          clave="webs-alta"),
-                    V.kpi("Desactualizadas", desact, f"{len(sin_soporte)} componentes sin soporte" if sin_soporte
-                          else "todo con soporte", "media" if desact else "ok", clave="webs-desact"),
-                    k_vulns, k_pend]
-        partes.append('<div class="kpis">' + "".join(kpis) + "</div>")
+            apoyo = "No hay nada crítico ni que se esté explotando."
+        return f"{V.cuantos(len(utiles), 'actualización', 'actualizaciones')} {verbo} {cuales}", apoyo
 
-        if not ctx.get("app"):
+    @staticmethod
+    def _corto(nombre: str) -> str:
+        return nombre if len(nombre) <= 14 else nombre.rsplit("/", 1)[-1]
+
+    def _mapa(self, comps: list, acts: list) -> str:
+        """Un bloque por componente, agrupados por web; el color es el de su peor vulnerabilidad."""
+        webs: dict[str, dict] = {}
+        for a in acts:
+            webs.setdefault(a["c"].get("app") or "", {"acts": [], "bien": []})["acts"].append(a)
+        malos = {a["c"]["clave"] for a in acts}
+        for c in comps:
+            w = webs.setdefault(c.get("app") or "", {"acts": [], "bien": []})
+            if c["clave"] not in malos:
+                w["bien"].append(c)
+        orden = sorted(webs, key=lambda w: (-max((ORDEN_SEVERIDAD[a["peor"]] for a in webs[w]["acts"]), default=0),
+                                            -sum(a["n"] for a in webs[w]["acts"]), w))
+        plegadas = [w for w in orden if not webs[w]["acts"]] if len(orden) > 10 else []
+        out = []
+        for w in orden:
+            if w in plegadas:
+                continue
+            nombre = w or self.v.cfg["general"]["nombre_web"]
+            d, bl = webs[w], []
+            for a in d["acts"][:11]:
+                c, tam = a["c"], "bl-g" if a["n"] > 30 else "bl-m" if a["n"] > 12 else ""
+                href = "/vulnerabilidades?" + urllib.parse.urlencode({"app": w, "comp": c["clave"]})
+                txt = (f'{c["nombre"]} {c["version"]}: {V.cuantos(a["n"], "vulnerabilidad", "vulnerabilidades")}, '
+                       f'la peor de gravedad {V.NOMBRE_SEV[a["peor"]].lower()}')
+                bl.append(f'<a class="bl bl-{a["peor"]} {tam}" href="{E(href, quote=True)}" title="{E(txt, quote=True)}" '
+                          f'aria-label="{E(txt, quote=True)}"><b>{E(self._corto(c["nombre"]))}</b><span>{a["n"]}</span></a>')
+            ficha = E("/vulnerabilidades?" + urllib.parse.urlencode({"app": w}), quote=True)
+            if len(d["acts"]) > 11:
+                resto = d["acts"][11:]
+                bl.append(f'<a class="bl bl-{resto[0]["peor"]}" href="{ficha}"><b>{len(resto)} más</b><span>{sum(a["n"] for a in resto)}</span></a>')
+            if len(d["bien"]) <= 2:
+                bl += [f'<a class="bl bl-ok" href="{ficha}" title="{E(c["nombre"], quote=True)} {E(c["version"], quote=True)}">'
+                       f'<b>{E(self._corto(c["nombre"]))}</b><span>Sin fallos</span></a>' for c in d["bien"]]
+            else:
+                bl.append(f'<a class="bl bl-ok" href="{ficha}"><b>{len(d["bien"])} componentes</b><span>Sin fallos</span></a>')
+            n = sum(a["n"] for a in d["acts"])
+            out.append(f'<div class="mw {"mw-6" if len(bl) > 5 else "mw-3" if len(bl) > 2 else ""}"><button type="button" class="mw-h" aria-pressed="false" '
+                       f'data-web="{E(w, quote=True)}" data-nombre="{E(nombre, quote=True)}" title="Ver solo las actualizaciones de {E(nombre, quote=True)}">'
+                       f'<b>{E(nombre)}</b><span>{V.cuantos(n, "fallo") if n else "sin fallos"}</span></button><div class="mw-b">{"".join(bl)}</div></div>')
+        pleg = ""
+        if plegadas:
+            enlaces = ", ".join(f'<a href="{E("/vulnerabilidades?" + urllib.parse.urlencode({"app": w}), quote=True)}">'
+                                f'{E(w or self.v.cfg["general"]["nombre_web"])}</a>' for w in plegadas)
+            pleg = f'<details><summary>{V.cuantos(len(plegadas), "web")} sin fallos</summary><div>{enlaces}</div></details>'
+        return f'<div class="mapa">{"".join(out)}</div>{pleg}'
+
+    def _leyenda(self, hs: list, ctx) -> str:
+        cuenta = {s: sum(1 for h in hs if h["severidad"] == s) for s in ORDEN_SEVERIDAD}
+        li = "".join(f'<a class="sev sev-{s}" href="{E(self._url_filtro(s, ctx), quote=True)}"><i aria-hidden="true"></i><span><b>{cuenta[s]}</b> '
+                     f'{n.lower() if cuenta[s] == 1 else n.lower() + "s"}</span></a>' for s, n in V.SEVERIDADES)
+        if cuenta["DESCONOCIDA"]:
+            li += f'<span class="sev"><i aria-hidden="true"></i><span><b>{cuenta["DESCONOCIDA"]}</b> sin puntuar</span></span>'
+        kev = sum(1 for h in hs if h.get("kev"))
+        if kev:
+            q = urllib.parse.urlencode({"kev": 1} | ({"app": ctx["app"]} if ctx.get("app") else {}))
+            li += f'<a class="sev" href="/vulnerabilidades?{q}">{V.icono("alerta", 14)}<span><b>{kev}</b> {"explotada" if kev == 1 else "explotadas"}</span></a>'
+        return (f'<div class="mapa-l"><span class="kpi" data-k="vulns"><b class="kpi-v">{len(hs)}</b> '
+                f'{"vulnerabilidad" if len(hs) == 1 else "vulnerabilidades"}:</span>{li}'
+                f'<span class="sev sev-ok"><i aria-hidden="true"></i>Sin fallos</span></div>')
+
+    def _salto(self, a: dict) -> str:
+        if a["destino"]:
+            return V.version_salto(a["c"]["version"], a["destino"])
+        return f'<span class="mono">{E(a["c"]["version"])}</span> <span class="muted peq">sin arreglo publicado</span>'
+
+    def _tarjeta_urgente(self, a: dict, varias: bool) -> str:
+        c = a["c"]
+        arregla = (f'La actualización corrige {a["corrige"]} de {V.cuantos(a["n"], "fallo")}.' if a["destino"]
+                   else "Todavía no hay ninguna versión que lo corrija.")
+        rama = f' La rama {E(str(a["rama"]["rama"]))} ya no recibe parches.' if a["rama"].get("sin_soporte") else ""
+        web = f'<span class="muted">{E(c.get("app") or "")}</span>' if varias else ""
+        return (f'<article class="urg" data-app="{E(c.get("app") or "", quote=True)}"><div class="urg-h"><h3>{E(c["nombre"])} {self._salto(a)}</h3>'
+                f'{web}</div>'
+                f'<p><b>{V.cuantos(a["kev"], "explotado", "explotados")} ahora mismo.</b> {arregla}{rama}</p>'
+                f'<div class="urg-f">{V.cuentas_sev(a["cuenta"])}{self._celda_resolver(c, "primario")}</div></article>')
+
+    def _tabla_cola(self, titulo: str, acts: list, id_: str, varias: bool) -> str:
+        filas = []
+        for i, a in enumerate(acts):
+            c = a["c"]
+            app = c.get("app") or ""
+            href = "/vulnerabilidades?" + urllib.parse.urlencode({"app": app, "comp": c["clave"]})
+            peso = sum(a["cuenta"][s] * 1000 ** (3 - k) for k, (s, _) in enumerate(V.SEVERIDADES))
+            filas.append(
+                f'<tr data-app="{E(app, quote=True)}"{" data-extra" if i >= 8 and len(acts) > 10 else ""}><td class="td-n" data-v="{E(c["nombre"], quote=True)}">'
+                f'<b><a href="{E(href, quote=True)}">{E(c["nombre"])}</a></b></td>'
+                f'<td data-l="Actualización">{self._salto(a)}</td>'
+                + (f'<td data-l="Web">{E(app) or "—"}</td>' if varias else "")
+                + f'<td data-l="Fallos" data-v="{peso}">{V.cuentas_sev(a["cuenta"])}</td>'
+                f'<td class="col-corr" data-l="Corrige" data-v="{a["corrige"]}">{a["corrige"]} de {a["n"]}</td>'
+                f'<td class="accion">{self._celda_resolver(c, "secundario btn-sm")}</td></tr>')
+        cab = (V.th("Componente") + V.th("Actualización") + (V.th("Web") if varias else "") + V.th("Fallos", "num", desc=True)
+               + V.th("Corrige", "num", desc=True) + "<th><span class='sr'>Acción</span></th>")
+        corta = len(acts) > 10
+        mas = ('<div class="mas">' + V.boton(f"Ver las {len(acts)}", "secundario", attrs='data-mas type="button"') + "</div>") if corta else ""
+        return V.tarjeta(f'<div class="tabla"><table id="{id_}" class="apila t-cola{" corta" if corta else ""}" data-corta><thead><tr>{cab}</tr></thead>'
+                         f'<tbody>{"".join(filas)}</tbody></table></div>{mas}', titulo)
+
+    def _cola(self, acts: list, varias: bool) -> str:
+        urg = [a for a in acts if a["kev"]]
+        grupos = [("Crítico", [a for a in acts if not a["kev"] and a["peor"] == "CRITICA"]),
+                  ("Importante", [a for a in acts if not a["kev"] and a["peor"] == "ALTA"]),
+                  ("Puede esperar", [a for a in acts if not a["kev"] and a["peor"] not in ("CRITICA", "ALTA")])]
+        out = ""
+        if urg:
+            out += V.tarjeta(f'<div class="urgentes">{"".join(self._tarjeta_urgente(a, varias) for a in urg)}</div>',
+                             "Urgente, se están explotando")
+        out += "".join(self._tabla_cola(t, g, f"t-cola-{i}", varias) for i, (t, g) in enumerate(grupos) if g)
+        ver_todas = V.boton("Ver todas las webs", "secundario btn-sm", attrs='id="solo-x" type="button"')
+        solo = (f'<div class="solo" id="solo" hidden><span>Solo <b id="solo-n"></b></span>'
+                f'{ver_todas}<a id="solo-f" href="/">Abrir la ficha de la web</a></div>'
+                f'<div id="solo-nada" hidden>{V.vacio("Esta web no tiene nada pendiente de actualizar.")}</div>')
+        return f'<div class="cola" id="cola">{solo}{out}</div>'
+
+    def inicio(self, ctx):
+        """Vista general: qué actualizar primero. Con una app elegida, lo mismo pero solo de ella."""
+        est, app = self.v.estado, ctx.get("app", "")
+        hs, comps, _ = self._datos(ctx)
+        apps = self._resumen_apps()
+        acts = self._actualizaciones(hs, comps)
+        varias = not app and len(apps) > 1
+        h1, apoyo = self._titular(hs, acts)
+        partes = [self._aviso_fuentes()]
+        if self.v.mant.activo():
+            partes.append(f'''<div class="banner banner-mal">{V.icono("power", 20)}<div><b>La web está en modo mantenimiento</b>
+<p>{E(self.v.mant.info().get("motivo", ""))}</p></div>{V.boton("Gestionar", "secundario", href="/mantenimiento")}</div>''')
+        if not comps:
             partes.append(self._tabla_webs(apps))
-        # gráfico: vulnerabilidades por componente y gravedad
-        por_comp: dict[str, dict] = {}
-        nombres = {}
-        varias = not ctx.get("app") and len(apps) > 1
-        for h in hs:
-            por_comp.setdefault(h["componente"], {}).setdefault(h["severidad"], 0)
-            por_comp[h["componente"]][h["severidad"]] += 1
-            # con varias apps a la vista, el mismo «php 8.1.2» puede estar en varias: se dice en cuál
-            nombres[h["componente"]] = (f"{h['nombre']} {h['version']}"
-                                        + (f" · {h['app']}" if varias and h.get("app") else ""))
-        orden = sorted(por_comp, key=lambda k: (-por_comp[k].get("CRITICA", 0), -sum(por_comp[k].values())))[:9]
-        tope = max((sum(por_comp[k].values()) for k in orden), default=1)
-        barras = "".join(V.barra_gravedad(por_comp[k], tope, nombres[k],
-                                          "/vulnerabilidades?q=" + urllib.parse.quote(nombres[k].split(" ")[0]))
-                         for k in orden) or V.vacio("Sin vulnerabilidades activas")
-        grafico = V.tarjeta(V.leyenda_gravedad() + barras, "Vulnerabilidades por componente",
-                            V.boton("Ver todas", "secundario", "flecha", href="/vulnerabilidades",
-                                    attrs='style="padding:4px 12px"'), icono_nombre="alerta")
-
-        m = self.v.mant.info()
-        ew = (f'<div class="estado-web"><div class="ew-i {"ew-off" if m["activo"] else "ew-on"}">'
-              f'{V.icono("power" if m["activo"] else "pulso", 26)}</div><div><b>'
-              f'{"En mantenimiento" if m["activo"] else "Web en línea"}</b>'
-              f'<span class="muted peq">{E(m.get("motivo", "Sirviendo con normalidad"))}</span></div></div>')
-        ramas = ""
-        if sin_soporte:
-            ramas = '<div style="margin-top:16px">' + "".join(
-                f'<div class="callout">{V.icono("alerta", 18)}<div><b>{E(c["nombre"])} {E(c["version"])}</b>'
-                f'{(" · " + E(c["app"])) if varias and c.get("app") else ""} sin parches '
-                f'de seguridad desde {E(str((est["info_ramas"][c["clave"]] or {}).get("fin_soporte")))}</div></div>'
-                for c in sin_soporte) + "</div>"
-        lateral = V.tarjeta(ew + ramas, "Estado de la web" if len(self.v.equipos) == 1
-                            else "Estado de este servidor", icono_nombre="pulso")
-        partes.append(f'<div class="grid g2">{grafico}{lateral}</div>')
-
-        # correcciones pendientes + lo más urgente
-        filas_p = "".join(self._item_plan(p) for p in pend[:5]) or V.vacio("No hay correcciones pendientes")
-        urgentes = sorted(hs, key=lambda h: (not h["critico"], not h.get("kev"), -ORDEN_SEVERIDAD[h["severidad"]],
-                                             -(h.get("cvss") or 0)))[:6]
-        filas_u = "".join(f'''<tr><td>{V.sev(h["severidad"])}</td><td class="mono">{self._enlace_cve(h)}{self._tags(h)}</td>
-<td><b>{E(h["nombre"])}</b> <span class="muted">{E(h["version"])}</span>{self._app_txt(h, ctx)}</td><td class="num">{h.get("cvss") or "—"}</td></tr>'''
-                          for h in urgentes)
-        t_urg = (f'<div class="tabla"><table><thead><tr><th>Gravedad</th><th>Identificador</th><th>Componente</th>'
-                 f'<th class="num">CVSS</th></tr></thead><tbody>{filas_u}</tbody></table></div>') if urgentes \
-            else V.vacio("Nada urgente")
-        partes.append(f'<div class="grid g2">{V.tarjeta(f"<div class=lista>{filas_p}</div>", "Correcciones pendientes", icono_nombre="llave")}'
-                      f'{V.tarjeta(t_urg, "Lo más urgente", icono_nombre="alerta")}</div>')
-        return self.envolver("Resumen", "".join(partes), "/", ctx, subtitulo=self._subtitulo(),
+        elif app:
+            ficha = "/vulnerabilidades?" + urllib.parse.urlencode({"app": app})
+            partes.append(V.tarjeta(self._mapa(comps, acts) + self._leyenda(hs, ctx), "Mapa de componentes",
+                                    V.boton("Abrir la ficha de la web", "secundario btn-sm", href=ficha)))
+        else:
+            conmuta = ('<div class="conmuta" role="group" aria-label="Cómo ver las webs">'
+                       '<button type="button" data-vista="mapa" aria-pressed="true">Mapa</button>'
+                       '<button type="button" data-vista="tabla" aria-pressed="false">Tabla</button></div>') if apps else ""
+            tabla = f'<div id="vista-tabla" hidden>{self._tabla_webs(apps)}</div>' if apps else ""
+            partes.append(V.tarjeta(f'<div id="vista-mapa">{self._mapa(comps, acts)}</div>{tabla}{self._leyenda(hs, ctx)}',
+                                    f"Webs vigiladas ({len(apps)})" if apps else "Componentes", conmuta))
+        if acts:
+            partes.append(self._cola(acts, varias))
+        viejas = [c for c in comps if (est.get("info_ramas", {}).get(c["clave"]) or {}).get("sin_soporte")]
+        if viejas:
+            partes.append(V.tarjeta('<div class="sops">' + "".join(
+                f'<div class="callout">{V.icono("alerta", 16)}<div><b>{E(c["nombre"])}</b> <span class="mono">{E(c["version"])}</span>'
+                f'{(" en " + E(c["app"])) if varias and c.get("app") else ""}<div class="muted peq">Sin parches desde el '
+                f'{E(_dia(est["info_ramas"][c["clave"]].get("fin_soporte")))}</div></div></div>' for c in viejas) + "</div>",
+                "Ramas sin soporte"))
+        return self.envolver("Vista general", "".join(partes), "/", ctx, h1=h1, subtitulo=f"<span>{E(apoyo)}</span>{self._analizado()}",
                              acciones=self._boton_resolver_app(ctx) + self._boton_analizar(),
                              refrescar=6 if self.v.en_curso else 0)
 
     # ------------------------------------------------------------------ webs (apps)
-    ESTADOS_WEB = {"critica": ("Crítica", "mal"), "vulnerable": ("Vulnerable", "aviso"),
-                   "desactualizada": ("Desactualizada", "info"), "ok": ("Al día", "ok")}
+    # estado -> (texto, tono, icono)
+    ESTADOS_WEB = {"critica": ("Crítica", "mal", "alerta"), "vulnerable": ("Vulnerable", "aviso", "alerta"),
+                   "desactualizada": ("Desactualizada", "neutro", "reloj"), "ok": ("Al día", "ok", "check")}
+
+    def _pill_web(self, estado: str) -> str:
+        texto, tono, ic = self.ESTADOS_WEB[estado]
+        return V.pill(texto, tono, icono_nombre=ic)
 
     def _url_web(self, app: str) -> str:
         """URL con la que se comprueba la web (por app o la general); solo para mostrarla."""
@@ -408,17 +561,17 @@ tu decisión</b><p>Claude ha preparado {n_c} cambio(s) y se han verificado en un
 
     def _tabla_webs(self, apps: dict) -> str:
         ciclo = (self.v.estado.get("ciclos") or [None])[0]
-        titulo, ic = f"Webs vigiladas ({len(apps)})", "globo"
+        titulo = f"Webs vigiladas ({len(apps)})"
         if not apps:
             if self.v.en_curso:
                 cuerpo = V.cargando("Analizando: las webs aparecerán aquí en cuanto termine.")
             elif not ciclo:
                 cuerpo = V.error("Todavía no se ha completado ningún análisis. Pulsa «Analizar ahora» y, si "
-                                 "vuelve a fallar, revisa los registros del contenedor.")
+                                 "vuelve a fallar, revisa los registros del contenedor.", self._boton_analizar())
             else:
                 cuerpo = V.vacio("No se ha detectado ninguna web (proyecto docker compose) en el último análisis.",
                                  "info")
-            return V.tarjeta(cuerpo, titulo, icono_nombre=ic)
+            return V.tarjeta(cuerpo, titulo)
         escaneo = _hora(ciclo.get("fin")) if ciclo else "—"
         varios = len(self.v.equipos) > 1           # con agentes: columna «Equipo» con su estado
         filas = []
@@ -433,66 +586,78 @@ tu decisión</b><p>Claude ha preparado {n_c} cambio(s) y se han verificado en un
                              else V.pill("Sin conexión", "mal"))
                 celda_eq = (f'<td data-l="Equipo" data-v="{E(nombre_eq)}"><span class="peq">{E(nombre_eq)}</span>'
                             f'{"<div>" + estado_eq + "</div>" if estado_eq else ""}</td>')
-            texto_e, tono = self.ESTADOS_WEB[d["estado"]]
             orden_e = list(self.ESTADOS_WEB).index(d["estado"])
-            pend = (f'<div class="peq" style="margin-top:4px">{V.pill(str(resumen["pend"]) + " pendiente(s) de aprobar", "aviso")}</div>'
+            pend = (f'<div>{V.pill(V.cuantos(resumen["pend"], "corrección", "correcciones") + " por aprobar", "info")}</div>'
                     if resumen["pend"] else "")
-            url = (f'<span class="url" title="{E(d["url"])}">{V.icono("externo", 12)}{E(d["url"])}</span>'
+            url = (f'<span class="url" title="{E(d["url"])}">{E(d["url"])}</span>'
                    if d["url"] else '<span class="url">sin URL configurada</span>')
             href = "/vulnerabilidades?app=" + urllib.parse.quote(app)
             c = d["principal"]
             texto = f'{app} {d["url"]} {" ".join(x["nombre"] for x in d["comps"])}'.lower()
-            celdas_sev = "".join(f'<td class="num" data-l="{E(n)}s" data-v="{d["cuenta"][s]}">'
+            celdas_sev = "".join(f'<td class="num sevc" data-l="{E(n)}s" data-v="{d["cuenta"][s]}">'
                                  f'{V.contador_sev(d["cuenta"][s], s)}</td>' for s, n in V.SEVERIDADES)
             filas.append(
                 f'<tr data-href="{E(href)}" data-estado="{d["estado"]}" data-texto="{E(texto)}">'
                 f'<td class="td-n" data-v="{E(app)}"><div class="web-n"><b><a href="{E(href)}">{E(app)}</a></b>{url}</div></td>'
                 f'{celda_eq}<td data-l="Versión" data-v="{E(c["nombre"] if c else "")}">{self._celda_version(d)}</td>'
-                f'<td data-l="Estado" data-v="{orden_e}">{V.pill(texto_e, tono)}{pend}</td>{celdas_sev}'
-                f'<td data-l="Último escaneo" data-v="{E((ciclo or {}).get("fin", ""))}"><span class="mono peq">{E(escaneo)}</span></td></tr>')
+                f'<td data-l="Estado" data-v="{orden_e}"><div>{self._pill_web(d["estado"])}{pend}</div></td>{celdas_sev}'
+                f'<td data-l="Último escaneo" data-v="{E((ciclo or {}).get("fin", ""))}"><span>{E(escaneo)}</span></td></tr>')
         filtros = V.filtros("#t-webs", "Buscar web, URL o componente", "webs",
-                            [("estado", k, V.ICONO_TONO[t], n) for k, (n, t) in self.ESTADOS_WEB.items()], abajo=True)
+                            [("estado", k, ic, n) for k, (n, _, ic) in self.ESTADOS_WEB.items()], abajo=True)
         cabecera = (V.th("Web") + (V.th("Equipo") if varios else "") + V.th("Versión actual → última") + V.th("Estado", "num")
-                    + "".join(V.th(n + "s", "num", "num") for _, n in V.SEVERIDADES) + V.th("Último escaneo"))
-        tabla = (f'{filtros}<div class="tabla tabla-sola"><table id="t-webs" class="ancha"><thead><tr>{cabecera}'
+                    + "".join(V.th(n + "s", "num", "num sevc", desc=True) for _, n in V.SEVERIDADES) + V.th("Último escaneo"))
+        tabla = (f'{filtros}<div class="tabla tabla-fija"><table id="t-webs" class="apila"><thead><tr>{cabecera}'
                  f'</tr></thead><tbody>{"".join(filas)}</tbody></table></div>'
                  + V.sin_coincidencias("#t-webs", "Ninguna web coincide con estos filtros."))
-        return V.tarjeta(tabla, titulo, '<span class="muted peq">Pulsa una web para ver sus vulnerabilidades</span>',
-                         icono_nombre=ic)
+        return tabla
 
-    def _ficha_web(self, app: str) -> str:
-        """Cabecera del detalle de una web: URL, estado, versión y recuento por gravedad."""
-        d = self._datos_web(app)
-        texto_e, tono = self.ESTADOS_WEB[d["estado"]]
-        ciclo = (self.v.estado.get("ciclos") or [{}])[0]
-        url = (f'<a href="{E(d["url"])}" target="_blank" rel="noopener" class="mono">{E(d["url"])}</a>'
-               if d["url"].startswith(("http://", "https://")) else '<span class="muted">sin URL configurada</span>')
-        cuentas = " ".join(f'<span>{V.contador_sev(d["cuenta"][s], s)}<span class="muted peq"> {E(n.lower())}</span></span>'
-                           for s, n in V.SEVERIDADES)
-        return V.tarjeta(
-            '<dl class="ficha">'
-            f'<div><dt>URL</dt><dd>{url}</dd></div>'
-            f'<div><dt>Estado</dt><dd>{V.pill(texto_e, tono)}</dd></div>'
-            f'<div><dt>Versión actual → última</dt><dd>{self._celda_version(d)}</dd></div>'
-            f'<div><dt>Vulnerabilidades</dt><dd>{cuentas}</dd></div>'
-            f'<div><dt>Último escaneo</dt><dd class="mono">{E(_hora(ciclo.get("fin")))}</dd></div></dl>',
-            app, icono_nombre="globo")
+    def _detalle_web(self, comps: list, acts: list, tabla: str) -> str:
+        """Dos paneles: los componentes de la web y, al lado, la ficha del elegido con sus vulnerabilidades."""
+        malos = {a["c"]["clave"] for a in acts}
+        bien = [c for c in comps if c["clave"] not in malos]
+        total = sum(a["n"] for a in acts)
+        items = [f'<button type="button" class="co" data-sel-comp="" aria-pressed="true"><span></span><b>Todos los fallos</b><span>{total}</span></button>']
+        fichas = []
+        planes = {p["componente"]["clave"]: p for p in reversed(self._planes())}
+        for a in acts:
+            c = a["c"]
+            clave = E(c["clave"], quote=True)
+            peor = (V.cuantos(a["cuenta"][a["peor"]], V.NOMBRE_SEV[a["peor"]].lower()) if a["peor"] in V.NOMBRE_SEV and a["peor"] != "DESCONOCIDA"
+                    else "sin puntuar")
+            items.append(f'<button type="button" class="co" data-sel-comp="{clave}" aria-pressed="false"><span class="sev sev-{a["peor"]}">'
+                         f'<i aria-hidden="true"></i></span><span><b>{E(c["nombre"])}</b><small>{peor}</small></span><span>{a["n"]}</span></button>')
+            quedan = a["n"] - a["corrige"]
+            notas = []
+            if a["sin_fix"]:
+                notas.append(f'{a["sin_fix"]} sin arreglo publicado')
+            if a["destino"] and quedan > a["sin_fix"]:
+                notas.append(f'{quedan - a["sin_fix"]} se {"corrige" if quedan - a["sin_fix"] == 1 else "corrigen"} en otra versión')
+            texto = f'Actualizar corrige {a["corrige"]} de {V.cuantos(a["n"], "fallo")}' if a["destino"] else V.cuantos(a["n"], "fallo")
+            rama = (f'<div class="callout">{V.icono("alerta", 16)}<div>La rama {E(str(a["rama"]["rama"]))} no recibe parches de seguridad desde el '
+                    f'{E(_dia(a["rama"].get("fin_soporte")))}.</div></div>') if a["rama"].get("sin_soporte") else ""
+            ult, pl = "", planes.get(c["clave"])
+            if pl and self.v.gestor.estado_resolver(c)[0] != "plan":
+                estado_pl = V.ESTADOS_PLAN.get(pl["estado"], (pl["estado"],))[0].lower()
+                ult = f'<a class="peq" href="/plan/{E(pl["id"])}">Último plan: {E(estado_pl)}</a>'
+            version = f'<div class="fc-v">{E(c["version"])}</div>'
+            fichas.append(
+                f'<section class="fc" data-ficha-comp="{clave}" hidden><div class="fc-h"><div><h2>{E(c["nombre"])}</h2>'
+                f'{V.version_salto(c["version"], a["destino"]) if a["destino"] else version}</div>'
+                f'<div class="fc-x">{self._celda_resolver(c, "primario")}{ult}</div></div>'
+                f'<div><div class="fc-t"><b>{texto}</b><span class="muted">{", ".join(notas) or "No queda ninguno"}</span></div>'
+                f'{V.barra_sev(a["cuenta"])}</div>{rama}</section>')
+        if bien:
+            lis = "".join(f'<li><span>{E(c["nombre"])}</span><span class="mono muted">{E(c["version"])}</span></li>' for c in bien)
+            items.append(f'<details{"" if acts else " open"}><summary>{V.cuantos(len(bien), "componente")} sin fallos</summary><div><ul>{lis}</ul></div></details>')
+        cab = f'{V.cuantos(len(comps), "componente")}, {V.cuantos(total, "fallo")}'
+        return (f'<div class="dos"><div class="lc"><h2>{cab}</h2>{"".join(items if acts else items[1:])}</div>'
+                f'<div id="ficha">{"".join(fichas)}{tabla}</div></div>')
 
-    def _item_plan(self, p):
-        a = p.get("analisis") or {}
-        c = p["componente"]
-        destino = a.get("version_objetivo") or "…"
-        n_ap = len(aprobados(p))
-        detalle = f"{len(p['hallazgos'])} vulnerabilidades · {len(p['cambios'])} cambio(s)"
-        if c.get("app"):
-            detalle = f"{c['app']} · " + detalle
-        if n_ap:
-            detalle += f" · {n_ap} aprobado(s)"
-        return f'''<div class="item"><div class="item-i">{V.icono("caja", 20)}</div>
-<div class="item-c"><b>{E(c["nombre"])}</b><span class="version"><span class="de">{E(c["version"])}</span>{V.icono("flecha", 14)}
-<span class="a">{E(destino)}</span></span><br><small>{E(detalle)}</small></div>
-<div class="item-x">{V.estado_verif((p.get("verificacion") or {}).get("estado"))}{V.estado_plan(p["estado"])}
-{V.boton("Revisar", "secundario", "flecha", href=f"/plan/{p['id']}", attrs='style="padding:4px 12px"')}</div></div>'''
+    @staticmethod
+    def _enlace_web(url: str) -> str:
+        if url.startswith(("http://", "https://")):
+            return f'<a href="{E(url)}" target="_blank" rel="noopener">{E(url)} {V.icono("externo", 14)}</a>'
+        return E(url) if url else "Sin URL configurada"
 
     @staticmethod
     def _url_filtro(sev: str, ctx) -> str:
@@ -525,6 +690,7 @@ tu decisión</b><p>Claude ha preparado {n_c} cambio(s) y se han verificado en un
                     key=lambda h: (not h["critico"], not h.get("kev"), -ORDEN_SEVERIDAD[h["severidad"]],
                                    -(h.get("cvss") or 0)))
         planes = {p["componente"]["clave"]: p for p in reversed(self._planes())}
+        app = ctx.get("app", "")
         comps = {c["clave"]: c for c in self.v.estado.get("componentes", [])}
         celdas_accion: dict[str, str] = {}      # una vez por componente: estado_resolver no es gratis
 
@@ -546,46 +712,52 @@ tu decisión</b><p>Claude ha preparado {n_c} cambio(s) y se han verificado en un
             epss_html = (f'<div class="meter"><b>{epss:.0%}</b><span><i style="width:{max(epss * 100, 3):.0f}%"></i>'
                          f'</span></div>') if epss is not None else '<span class="muted">—</span>'
             fix = h.get("corregido_en") or []
-            fix_html = (f'<span class="mono fix">{E(", ".join(fix))}</span>' if fix
-                        else '<span class="muted peq">Sin versión con fix</span>')
+            fix_html = ("<div>" + "".join(f'<div class="mono fix">{E(x)}</div>' for x in fix) + "</div>" if fix
+                        else '<span class="muted">Sin fix</span>')
             texto = f"{h['id']} {h['nombre']} {h['version']} {h.get('app', '')} {h['resumen']}".lower()
             filas.append(
-                f'<tr data-sev="{h["severidad"]}" data-kev="{1 if h.get("kev") else 0}" data-texto="{E(texto)}">'
-                f'<td data-v="{ORDEN_SEVERIDAD[h["severidad"]]}">{V.sev(h["severidad"])}</td>'
+                f'<tr data-comp="{E(h["componente"], quote=True)}" data-sev="{h["severidad"]}" data-kev="{1 if h.get("kev") else 0}" data-texto="{E(texto)}">'
+                f'<td data-l="Gravedad" data-v="{ORDEN_SEVERIDAD[h["severidad"]]}">{V.sev(h["severidad"])}</td>'
                 f'<td class="td-cve" data-v="{E(h["id"])}"><span class="mono">{self._enlace_cve(h)}</span>{self._tags(h)}'
-                f'<div class="clamp muted peq" title="{E(h["resumen"])}">{E(h["resumen"])}</div>'
-                f'<div class="muted peq">{E(h["fuente"])} · {E(h.get("publicado") or "")}</div></td>'
-                f'<td data-v="{E(h["nombre"])}"><b>{E(h["nombre"])}</b>{self._app_txt(h, ctx)}</td>'
-                f'<td class="mono" data-v="{E(h["version"])}">{E(h["version"])}</td>'
-                f'<td data-v="{E(fix[0] if fix else "")}">{fix_html}</td>'
-                f'<td class="num" data-v="{h.get("cvss") or 0}">{h.get("cvss") or "—"}</td>'
-                f'<td class="num" data-v="{epss or 0}">{epss_html}</td>'
-                f'<td class="accion">{accion(h)}</td></tr>')
-        chips = "".join(f'<button class="chip" data-sev="{s}" type="button">{V.sev(s)}</button>' for s, _ in V.SEVERIDADES)
+                f'<span class="orig muted peq">{E(h["fuente"])}{", " + E(_dia(h["publicado"])) if h.get("publicado") else ""}</span>'
+                f'<div class="clamp muted peq" title="{E(h["resumen"])}">{E(h["resumen"])}</div></td>'
+                f'<td class="col-comp" data-l="Componente" data-v="{E(h["nombre"])}"><b>{E(h["nombre"])}</b>{self._app_txt(h, ctx)}'
+                + (f'<div class="mono muted">{E(h["version"])}</div></td>' if app else
+                   f'</td><td class="mitad" data-l="Versión afectada" data-v="{E(h["version"])}"><span class="mono">{E(h["version"])}</span></td>') +
+                f'<td class="mitad" data-l="Versión con fix" data-v="{E(fix[0] if fix else "")}">{fix_html}</td>'
+                f'<td class="num mitad" data-l="CVSS" data-v="{h.get("cvss") or 0}">{h.get("cvss") or "—"}</td>'
+                f'<td class="num mitad" data-l="EPSS" data-v="{epss or 0}">{epss_html}</td>'
+                + ("" if app else f'<td class="accion">{accion(h)}</td>') + "</tr>")
+        chips = "".join(f'<button class="chip" data-sev="{s}" type="button" aria-pressed="false">{V.sev(s)}</button>' for s, _ in V.SEVERIDADES)
         filtros = f'''<div class="filtros"><label class="buscar">{V.icono("buscar", 16)}<input id="f-q" type="search"
-placeholder="Buscar CVE, componente o texto" aria-label="Buscar vulnerabilidades"></label>{chips}
-<button class="chip" id="f-kev" type="button">{V.icono("alerta", 14)}Solo explotadas</button>
-<span class="contador" id="f-n"></span></div>'''
-        boton_mas = V.boton("Mostrar más", "secundario", "flecha", attrs='id="f-mas" type="button" hidden')
-        cabecera = (V.th("Gravedad", "num") + V.th("CVE y descripción") + V.th("Componente") + V.th("Versión afectada")
-                    + V.th("Versión con fix") + V.th("CVSS", "num", "num") + V.th("EPSS", "num", "num")
-                    + "<th>Corrección</th>")
+placeholder="Buscar CVE, componente o texto" aria-label="Buscar vulnerabilidades"></label><div class="chips-f">{chips}
+<button class="chip" id="f-kev" type="button" aria-pressed="false">{V.icono("alerta", 14)}Solo explotadas</button></div>
+<span class="contador" id="f-n" aria-live="polite"></span></div>'''
+        boton_mas = V.boton("Mostrar más", "secundario", attrs='id="f-mas" type="button" hidden')
+        cabecera = (V.th("Gravedad", "num", desc=True) + V.th("CVE y descripción") + V.th("Componente", clase="col-comp") + ("" if app else V.th("Versión afectada"))
+                    + V.th("Versión con fix") + V.th("CVSS", "num", "num", True) + V.th("EPSS", "num", "num", True)
+                    + ("" if app else "<th>Corrección</th>"))
         if filas:
-            tabla = (f'<div class="tabla"><table id="t-vulns" class="ancha"><thead><tr>{cabecera}</tr></thead>'
-                     f'<tbody>{"".join(filas)}</tbody></table></div><div class="mas">{boton_mas}</div>')
+            tabla = (f'{filtros}<div class="tabla tabla-fija"><table id="t-vulns" class="apila"><thead><tr>{cabecera}</tr></thead>'
+                     f'<tbody>{"".join(filas)}</tbody></table></div><div class="mas">{boton_mas}</div>'
+                     + V.sin_coincidencias("#t-vulns", "Ninguna vulnerabilidad coincide con estos filtros."))
         elif self.v.en_curso:
             tabla = V.cargando("Analizando: las vulnerabilidades aparecerán aquí en cuanto termine.")
         elif not self.v.estado.get("ciclos"):
-            tabla = V.error("Todavía no se ha completado ningún análisis. Pulsa «Analizar ahora».")
+            tabla = V.error("Todavía no se ha completado ningún análisis.", self._boton_analizar())
         else:
             tabla = V.vacio("Sin vulnerabilidades activas")
-        app = ctx.get("app", "")
-        ficha = self._ficha_web(app) if app else ""
-        cuerpo = ficha + (V.tarjeta(filtros) if filas else "") + V.tarjeta(tabla)
-        titulo = f"Vulnerabilidades de {app}" if app else "Vulnerabilidades"
+        cuerpo = self._aviso_fuentes()
+        if app:
+            mios = [c for c in comps.values() if c.get("app") == app]
+            cuerpo += self._detalle_web(mios, self._actualizaciones(hs, mios), tabla)
+            sub = f'{self._analizado()}<span>{self._enlace_web(self._url_web(app))}</span>'
+        else:
+            cuerpo += V.tarjeta(tabla)
+            sub = f"{len(hs)} activas. Primero las explotadas y las críticas."
+        titulo = app or "Vulnerabilidades"
         return self.envolver(titulo, cuerpo, "/vulnerabilidades", ctx,
-                             subtitulo=f"{len(hs)} activas, ordenadas por urgencia (explotadas y críticas primero). "
-                                       "Pulsa una cabecera para ordenar.",
+                             subtitulo=sub, migas=[("Vista general", "/?app=")] if app else None,
                              acciones=self._boton_resolver_app(ctx) + self._boton_analizar(),
                              refrescar=6 if self.v.en_curso and not filas else 0)
 
@@ -610,7 +782,7 @@ placeholder="Buscar CVE, componente o texto" aria-label="Buscar vulnerabilidades
             if r.get("sin_soporte"):
                 soporte, k_sop = V.pill(f"Sin soporte ({r['rama']})", "mal"), "sin"
             elif r:
-                soporte, k_sop = V.pill(f"Hasta {r.get('fin_soporte')}", "ok"), "ok"
+                soporte, k_sop = V.pill(f"Hasta {_dia(r.get('fin_soporte'))}", "ok"), "ok"
             else:
                 soporte, k_sop = '<span class="muted">—</span>', "na"
             desact = bool(r.get("desactualizada"))
@@ -623,34 +795,33 @@ placeholder="Buscar CVE, componente o texto" aria-label="Buscar vulnerabilidades
             filas.append(
                 f'<tr data-texto="{E(texto)}" data-vul="{"si" if total else "no"}" data-soporte="{k_sop}" '
                 f'data-desact="{"si" if desact else "no"}">'
-                f'<td data-v="{E(c["nombre"])}"><b>{E(c["nombre"])}</b><div class="muted peq">{E(tipo)}</div>'
-                f'{self._app_txt(c, ctx)}</td>'
-                f'<td data-v="{1 if ultima else 0}">{V.version_salto(c["version"], ultima)}</td>'
-                f'<td data-v="{peso}">{vul}</td><td data-v="{ {"sin": 0, "ok": 1, "na": 2}[k_sop]}">{soporte}</td>'
-                f'<td>{E(origenes.get(c["origen"], c["origen"]))}<div class="muted peq ruta" title="{E(c["detalle"])}">'
-                f'{E(detalle[-70:])}{(" · " + E(c["contenedor"])) if c["contenedor"] else ""}</div></td>'
+                f'<td class="td-n" data-v="{E(c["nombre"])}"><b>{E(c["nombre"])}</b><div class="muted peq">{E(tipo)}'
+                f'{(", " + E(c["app"])) if c.get("app") and not ctx.get("app") else ""}</div></td>'
+                f'<td data-l="Versión" data-v="{1 if ultima else 0}">{V.version_salto(c["version"], ultima or (c["version"] if r else None))}</td>'
+                f'<td data-l="Vulnerabilidades" data-v="{peso}">{vul}</td><td data-l="Soporte" data-v="{ {"sin": 0, "ok": 1, "na": 2}[k_sop]}">{soporte}</td>'
+                f'<td data-l="Detectado por">{E(origenes.get(c["origen"], c["origen"]))}<div class="muted peq ruta" title="{E(c["detalle"])}">'
+                f'{E(detalle[-70:])}{(", " + E(c["contenedor"])) if c["contenedor"] else ""}</div></td>'
                 f'<td class="accion">{self._celda_resolver(c)}</td></tr>')
         if filas:
-            filtros = V.filtros("#t-comps", "Buscar componente, versión o contenedor", "componentes", [
+            filtros = V.filtros("#t-comps", "Buscar componente o contenedor", "componentes", [
                 ("vul", "si", "alerta", "Con vulnerabilidades"), ("desact", "si", "reloj", "Desactualizados"),
                 ("soporte", "sin", "x", "Sin soporte")])
             cabecera = (V.th("Componente y tipo") + V.th("Versión actual → última", "num")
-                        + V.th("Vulnerabilidades", "num") + V.th("Soporte", "num") + V.th("Detectado por")
+                        + V.th("Vulnerabilidades", "num", desc=True) + V.th("Soporte", "num") + V.th("Detectado por")
                         + "<th>Corrección</th>")
-            cuerpo = (V.tarjeta(filtros)
-                      + V.tarjeta(f'<div class="tabla"><table id="t-comps" class="ancha"><thead><tr>{cabecera}</tr></thead>'
+            cuerpo = (V.tarjeta(f'{filtros}<div class="tabla tabla-fija"><table id="t-comps" class="apila"><thead><tr>{cabecera}</tr></thead>'
                                   f'<tbody>{"".join(filas)}</tbody></table></div>'
                                   + V.sin_coincidencias("#t-comps", "Ningún componente coincide con estos filtros.")))
         elif self.v.en_curso:
             cuerpo = V.tarjeta(V.cargando("Analizando: los componentes aparecerán aquí en cuanto termine."))
         elif not est.get("ciclos"):
             cuerpo = V.tarjeta(V.error("Todavía no se ha completado ningún análisis. Pulsa «Analizar ahora» y, si "
-                                       "vuelve a fallar, revisa los registros del contenedor."))
+                                       "vuelve a fallar, revisa los registros del contenedor.", self._boton_analizar()))
         else:
             cuerpo = V.tarjeta(V.vacio("No se ha detectado ningún componente. Revisa [deteccion] en la configuración.",
                                        "info"))
-        return self.envolver("Componentes", cuerpo, "/componentes", ctx,
-                             subtitulo=f"{len(comps)} componentes detectados. Claude solo trabaja cuando pulsas «Corregir con Claude»",
+        return self.envolver("Componentes", self._aviso_fuentes() + cuerpo, "/componentes", ctx,
+                             subtitulo=f"{V.cuantos(len(comps), 'componente detectado', 'componentes detectados')}. Claude solo trabaja cuando pulsas «Corregir con Claude».",
                              acciones=self._boton_resolver_app(ctx) + self._boton_analizar(),
                              refrescar=6 if self.v.en_curso and not filas else 0)
 
@@ -663,11 +834,11 @@ placeholder="Buscar CVE, componente o texto" aria-label="Buscar vulnerabilidades
         cl = p.get("claude") or {}
         t = cl.get("total") or {}
         if not cl.get("llamadas"):
-            return '<td class="num" data-v="0"><span class="muted">—</span></td>'
+            return '<td class="num" data-l="Consumo" data-v="0"><span class="muted">—</span></td>'
         d5 = (t.get("delta") or {}).get("five_hour")
         modelo = consumo.NOMBRE_MODELO.get(cl.get("modelo"), cl.get("modelo") or "")
-        return (f'<td class="num" data-v="{t.get("coste_usd") or 0}"><span class="mono">{E(consumo.usd(t.get("coste_usd")))}</span>'
-                f'<div class="muted peq">{E(modelo)}{(" · 5 h +" + E(consumo.pct(d5))) if d5 is not None else ""}</div></td>')
+        return (f'<td class="num" data-l="Consumo" data-v="{t.get("coste_usd") or 0}">{E(consumo.usd(t.get("coste_usd")))}'
+                f'<div class="muted peq">{E(modelo)}{(", 5 h +" + E(consumo.pct(d5))) if d5 is not None else ""}</div></td>')
 
     def _tabla_planes(self, planes: list, id_: str, ctx) -> str:
         filas = []
@@ -678,27 +849,26 @@ placeholder="Buscar CVE, componente o texto" aria-label="Buscar vulnerabilidades
             salto = (V.version_salto(c["version"], destino) if destino
                      else f'<span class="mono">{E(c["version"])}</span> <span class="muted peq">sin versión objetivo</span>')
             n_ap = len(aprobados(p))
-            cambios = f'{len(p["cambios"])}' + (f'<div class="muted peq">{n_ap} aprobado(s)</div>' if n_ap else "")
+            cambios = f'{len(p["cambios"])}' + (f'<div class="muted peq">{V.cuantos(n_ap, "aprobado")}</div>' if n_ap else "")
             href = f"/plan/{p['id']}"
-            boton = V.boton("Revisar" if p["estado"] == "pendiente_aprobacion" else "Ver", "secundario", "flecha",
-                            href=href, attrs='style="padding:4px 12px"')
+            boton = V.boton("Revisar" if p["estado"] == "pendiente_aprobacion" else "Ver", "secundario btn-sm", href=href)
             texto = f'{c["nombre"]} {c["version"]} {destino or ""} {c.get("app", "")} {p["id"]}'.lower()
             filas.append(
                 f'<tr data-href="{E(href)}" data-texto="{E(texto)}" data-grupo="{self.GRUPO_PLAN.get(p["estado"], "otro")}">'
-                f'<td data-v="{E(c["nombre"])}"><b><a href="{E(href)}">{E(c["nombre"])}</a></b>{self._app_txt(c, ctx)}</td>'
-                f'<td>{salto}</td>'
-                f'<td class="num" data-v="{len(p["hallazgos"])}">{len(p["hallazgos"])}</td>'
-                f'<td class="num" data-v="{len(p["cambios"])}">{cambios}</td>'
-                f'<td>{V.estado_verif((p.get("verificacion") or {}).get("estado"))}</td>'
-                f'<td data-v="{E(p["estado"])}">{V.estado_plan(p["estado"])}</td>'
+                f'<td class="td-n" data-v="{E(c["nombre"])}"><b><a href="{E(href)}">{E(c["nombre"])}</a></b>{self._app_txt(c, ctx)}</td>'
+                f'<td data-l="Versión">{salto}</td>'
+                f'<td data-l="Estado" data-v="{E(p["estado"])}">{V.estado_plan(p["estado"])}</td>'
+                f'<td data-l="Verificación">{V.estado_verif((p.get("verificacion") or {}).get("estado"))}</td>'
+                f'<td class="num mitad" data-l="Vulnerabilidades" data-v="{len(p["hallazgos"])}">{len(p["hallazgos"])}</td>'
+                f'<td class="num mitad" data-l="Cambios" data-v="{len(p["cambios"])}">{cambios}</td>'
                 f'{self._celda_consumo(p)}'
-                f'<td data-v="{E(p.get("creado", ""))}"><span class="mono peq">{E(_hora(p.get("creado")))}</span></td>'
+                f'<td data-l="Creado" data-v="{E(p.get("creado", ""))}"><span>{E(_hora(p.get("creado")))}</span></td>'
                 f'<td class="accion">{boton}</td></tr>')
-        cabecera = (V.th("Componente") + V.th("Versión actual → propuesta") + V.th("Vulns.", "num", "num")
-                    + V.th("Cambios", "num", "num") + V.th("Verificación") + V.th("Estado")
-                    + V.th("Consumo", "num", "num") + V.th("Creado")
+        cabecera = (V.th("Componente") + V.th("Versión actual → propuesta") + V.th("Estado") + V.th("Verificación")
+                    + V.th("Vulns.", "num", "num", True) + V.th("Cambios", "num", "num", True)
+                    + V.th("Consumo", "num", "num", True) + V.th("Creado", desc=True)
                     + "<th><span class='sr'>Acción</span></th>")
-        return (f'<div class="tabla"><table id="{id_}" class="ancha"><thead><tr>{cabecera}</tr></thead>'
+        return (f'<div class="tabla tabla-fija"><table id="{id_}" class="apila"><thead><tr>{cabecera}</tr></thead>'
                 f'<tbody>{"".join(filas)}</tbody></table></div>')
 
     def _tarjeta_consumo(self, p) -> str:
@@ -723,14 +893,14 @@ placeholder="Buscar CVE, componente o texto" aria-label="Buscar vulnerabilidades
             filas += [f"<dt>Llamadas</dt><dd>{len(llamadas)}"
                       f"{' (análisis + reintento)' if len(llamadas) > 1 else ''}</dd>",
                       f"<dt>Duración</dt><dd>{(t.get('duracion_s') or 0) / 60:.1f} min</dd>",
-                      f"<dt>Tokens</dt><dd class='peq'><span class='mono'>{tk.get('entrada', 0) + tk.get('cache_escritura', 0) + tk.get('cache_lectura', 0):,}</span> de entrada "
-                      f"(<span class='mono'>{tk.get('cache_lectura', 0):,}</span> de caché) · "
-                      f"<span class='mono'>{tk.get('salida', 0):,}</span> de salida</dd>".replace(",", "."),
-                      f"<dt>Si fuera por API</dt><dd><b class='mono'>{E(consumo.usd(t.get('coste_usd')))}</b>"
+                      f"<dt>Tokens</dt><dd>{tk.get('entrada', 0) + tk.get('cache_escritura', 0) + tk.get('cache_lectura', 0):,} de entrada "
+                      f"({tk.get('cache_lectura', 0):,} de caché) y "
+                      f"{tk.get('salida', 0):,} de salida</dd>".replace(",", "."),
+                      f"<dt>Si fuera por API</dt><dd><b>{E(consumo.usd(t.get('coste_usd')))}</b>"
                       f" <span class='muted peq'>no se cobra: va con tu plan</span></dd>"]
         if est:
-            filas.append(f"<dt>Estimado antes</dt><dd class='peq'><span class='mono'>{E(consumo.usd(est.get('coste_usd')))}</span>"
-                         + "".join(f" · {nombre} +{consumo.pct(est['plan'][k]['delta'])}"
+            filas.append(f"<dt>Estimado antes</dt><dd>{E(consumo.usd(est.get('coste_usd')))}"
+                         + "".join(f", {nombre} +{consumo.pct(est['plan'][k]['delta'])}"
                                    for k, nombre in (("five_hour", "5 h"), ("seven_day", "semana"))
                                    if (est.get("plan") or {}).get(k, {}).get("delta") is not None) + "</dd>")
         if not llamadas:
@@ -738,7 +908,7 @@ placeholder="Buscar CVE, componente o texto" aria-label="Buscar vulnerabilidades
                       + ("Claude está trabajando: el consumo real aparecerá al terminar."
                          if p["estado"] in TRANSITORIOS else "No hay datos de consumo de esta ejecución.") + "</p>")
         return V.tarjeta(barras + f'<dl class="dl" style="margin-top:16px">{"".join(filas)}</dl>',
-                         "Consumo de Claude", icono_nombre="pulso")
+                         "Consumo de Claude")
 
     def _tarjeta_uso_plan(self) -> str:
         """Estado actual del plan de Claude (última medición) y lo gastado por el vigilante."""
@@ -760,46 +930,46 @@ placeholder="Buscar CVE, componente o texto" aria-label="Buscar vulnerabilidades
         delta7 = sum((h.get("delta") or {}).get("seven_day", 0) for h in semana)
         medido = (_hora(dt.datetime.fromtimestamp(lim["fecha"]).isoformat(timespec="seconds"))
                   if lim.get("fecha") else "—")
-        resumen = (f'<dl class="dl" style="margin-top:16px"><dt>Últimos 7 días</dt><dd>{len(semana)} ejecución(es) · '
+        resumen = (f'<dl class="dl" style="margin-top:16px"><dt>Últimos 7 días</dt><dd>{V.cuantos(len(semana), "ejecución", "ejecuciones")}, '
                    f'+{consumo.pct(delta7)} del límite semanal</dd>'
-                   f'<dt>Si fuera por API</dt><dd><b class="mono">{E(consumo.usd(coste7))}</b> en 7 días · '
-                   f'<span class="mono">{E(consumo.usd(sum(h.get("coste_usd") or 0 for h in hist)))}</span> en total</dd>'
+                   f'<dt>Si fuera por API</dt><dd><b>{E(consumo.usd(coste7))}</b> en 7 días, '
+                   f'{E(consumo.usd(sum(h.get("coste_usd") or 0 for h in hist)))} en total</dd>'
                    f'<dt>Medido</dt><dd>{E(medido)} <span class="muted peq">(se actualiza con cada ejecución; '
                    f'incluye tu uso de Claude fuera del vigilante)</span></dd></dl>')
-        return V.tarjeta(barras + resumen, "Uso de tu plan de Claude", icono_nombre="pulso")
+        return V.tarjeta(barras + resumen, "Uso de tu plan de Claude")
 
     def correcciones(self, ctx):
         planes = self._datos(ctx)[2]
         activos = [p for p in planes if p["estado"] in ("pendiente_aprobacion", *TRANSITORIOS)]
         historial = [p for p in planes if p not in activos]
         if not planes:
-            ayuda = ("Todavía no has pedido ninguna corrección. Claude no hace nada por su cuenta: ve a Componentes y "
+            ayuda = ("Todavía no has pedido ninguna corrección. Ve a Componentes y "
                      "pulsa «Corregir con Claude» en el que quieras arreglar." if claude.disponible(self.v.cfg["claude"])
                      else "Inicia sesión en Claude Code o configura CLAUDE_CODE_OAUTH_TOKEN (claude setup-token) para poder pedirle correcciones a Claude.")
-            cuerpo = V.tarjeta(V.vacio(ayuda, "llave") + '<div style="text-align:center">'
-                               + V.boton("Ir a Componentes", "secundario", "flecha", href="/componentes") + "</div>")
+            cuerpo = V.tarjeta(V.vacio(ayuda, "llave", V.boton("Ir a Componentes", "secundario", href="/componentes")
+                                       if claude.disponible(self.v.cfg["claude"])
+                                       else V.boton("Configurar Claude", "secundario", href="/ajustes/claude")))
         else:
             en_curso = sum(1 for p in activos if p["estado"] in TRANSITORIOS)
             extra = (f'<span class="muted peq">{V.icono("refrescar", 14, "gira")} {en_curso} en curso: '
                      f'la página se actualiza sola</span>') if en_curso else ""
             cuerpo = V.tarjeta(self._tabla_planes(activos, "t-planes-activos", ctx) if activos
                                else V.vacio("Nada pendiente de tu decisión"),
-                               f"Pendientes y en curso ({len(activos)})", extra, icono_nombre="llave")
+                               f"Pendientes y en curso ({len(activos)})", extra)
             if historial:
                 filtros = V.filtros("#t-planes", "Buscar componente, versión o plan", "correcciones", [
                     ("grupo", "aplicado", "check", "Aplicadas"), ("grupo", "fallo", "x", "Con fallo"),
                     ("grupo", "otro", "punto", "Rechazadas u obsoletas")], abajo=True)
-                cuerpo += V.tarjeta(filtros + self._tabla_planes(historial, "t-planes", ctx).replace(
-                    'class="tabla"', 'class="tabla tabla-sola"', 1)
+                cuerpo += V.tarjeta(filtros + self._tabla_planes(historial, "t-planes", ctx)
                                     + V.sin_coincidencias("#t-planes", "Ninguna corrección coincide con estos filtros."),
-                                    f"Historial ({len(historial)})", icono_nombre="reloj")
-        explic = (f'<div class="banner banner-info">{V.icono("candado", 22)}<div><b>Cómo funciona</b><p>Claude solo trabaja cuando TÚ se lo pides, con el botón «Corregir con Claude». '
-                  'Entonces propone cambios concretos y los justifica uno a uno; el vigilante los prueba en una copia con contenedores de '
-                  'prueba. Tú apruebas o rechazas cada cambio (o todos). Solo entonces se aplica, con copia de seguridad '
-                  'y posibilidad de revertir.</p></div></div>')
+                                    f"Historial ({len(historial)})")
+        explic = V.tarjeta(
+            '<p style="margin:0;max-width:80ch">Claude solo trabaja cuando se lo pides con «Corregir con Claude». Propone cambios '
+            'concretos y justifica cada uno, y Patchwarden los prueba en una copia de la web. Tú apruebas o rechazas cada cambio. '
+            'Solo entonces se aplica, con copia de seguridad y con la opción de revertir.</p>', "Cómo funciona")
         cuerpo += self._tarjeta_uso_plan()
-        return self.envolver("Correcciones", explic + cuerpo, "/correcciones", ctx,
-                             subtitulo="Planes de corrección que has pedido a Claude",
+        return self.envolver("Correcciones", cuerpo + explic, "/correcciones", ctx,
+                             subtitulo="Lo que has pedido corregir a Claude, para revisar, aprobar, aplicar o revertir.",
                              acciones=self._boton_resolver_app(ctx),
                              refrescar=5 if any(p["estado"] in TRANSITORIOS for p in planes) else 0)
 
@@ -818,32 +988,27 @@ placeholder="Buscar CVE, componente o texto" aria-label="Buscar vulnerabilidades
         n_ap, n_pe = len(aprobados(p)), len(pendientes(p))
         n_re = sum(1 for x in p["cambios"] if x.get("decision") == "rechazado")
         if abierto and p["cambios"]:
-            lista_ap = "; ".join(f'{x["n"]}. {x["titulo"]}' for x in aprobados(p))
-            lista_todo = "; ".join(f'{x["n"]}. {x["titulo"]}' for x in p["cambios"])
-            botones = [f'''<form method="post" action="/api/plan/{p["id"]}/todo" data-confirmar="Se rechazarán los {len(p["cambios"])}
-cambios y no se aplicará nada." data-titulo="Rechazar todo" data-boton="Rechazar todo" data-tono="btn-rojo">
+            res_ap, res_todo = self._resumen_aplicar(p, aprobados(p)), self._resumen_aplicar(p, p["cambios"])
+            botones = [f'''<form method="post" action="/api/plan/{p["id"]}/todo" data-confirmar="No se aplicará nada. Esta decisión cierra el plan." data-titulo="Rechazar todo" data-boton="Rechazar todo" data-tono="btn-rojo">
 <input type="hidden" name="decision" value="rechazado">{V.boton("Rechazar todo", "peligro", "x")}</form>''']
             if n_ap:
-                botones.append(f'''<form method="post" action="/api/plan/{p["id"]}/aplicar" data-confirmar="Se aplicarán los
-{n_ap} cambio(s) aprobados en la web ({E(lista_ap, quote=True)}), con copia de seguridad previa y comprobación posterior.
-Si la web no responde bien, se restaurará lo anterior automáticamente." data-titulo="Aplicar {n_ap} cambio(s)" data-boton="Aplicar ahora" data-tono="btn-ok">
-{V.boton(f"Aplicar {n_ap} aprobado(s)", "ok", "play")}</form>''')
-            botones.append(f'''<form method="post" action="/api/plan/{p["id"]}/todo" data-confirmar="Se aprobarán los
-{len(p["cambios"])} cambios y se aplicarán ya en la web ({E(lista_todo, quote=True)}), con copia de seguridad previa." data-titulo="Aprobar todo y aplicar"
-data-boton="Aprobar y aplicar"><input type="hidden" name="decision" value="aprobado">
+                botones.append(f'''<form method="post" action="/api/plan/{p["id"]}/aplicar" data-confirmar="Se modificará el código de la web desplegada."{res_ap}
+data-titulo="Aplicar {V.cuantos(n_ap, "cambio aprobado", "cambios aprobados")}" data-boton="Aplicar ahora" data-tono="btn-ok">
+{V.boton(f"Aplicar {V.cuantos(n_ap, 'cambio aprobado', 'cambios aprobados')}", "ok", "play")}</form>''')
+            botones.append(f'''<form method="post" action="/api/plan/{p["id"]}/todo" data-confirmar="Se aprobarán todos los cambios y se modificará ya el código de la web desplegada."{res_todo} data-titulo="Aprobar todo y aplicar"
+data-boton="Aprobar y aplicar" data-tono="btn-ok"><input type="hidden" name="decision" value="aprobado">
 {V.boton("Aprobar todo y aplicar", "primario", "check")}</form>''')
-            partes.append(f'''<div class="decision"><div class="resumen"><span><b>{len(p["cambios"])}</b> cambios propuestos</span>
+            partes.append(f'''<div class="decision"><div class="resumen"><span><b>{len(p["cambios"])}</b> {"cambio propuesto" if len(p["cambios"]) == 1 else "cambios propuestos"}</span>
 <span><b>{n_ap}</b> aprobados</span><span><b>{n_re}</b> rechazados</span><span><b>{n_pe}</b> sin decidir</span></div>
 <div class="top-x">{"".join(botones)}</div></div>''')
         elif p["estado"] in ("aplicado", "fallo_aplicacion"):
             partes.append(f'''<div class="decision"><div class="resumen"><span>{V.estado_plan(p["estado"])}</span>
 <span>Aplicado por <b>{E(ap.get("por", ""))}</b> el {E(_hora(ap.get("inicio")))}</span></div>
-<form method="post" action="/api/plan/{p["id"]}/revertir" data-confirmar="Se restaurarán los ficheros desde la copia
-de seguridad y se volverá a desplegar la versión anterior." data-titulo="Revertir cambios" data-boton="Revertir"
+<form method="post" action="/api/plan/{p["id"]}/revertir" data-confirmar="La web volverá a la versión anterior y sus vulnerabilidades volverán a estar activas."{self._resumen_revertir(p)} data-titulo="Revertir cambios" data-boton="Revertir"
 data-tono="btn-rojo">{V.boton("Revertir a como estaba", "peligro", "deshacer")}</form></div>''')
 
         if p.get("no_cubiertos"):
-            partes.append(f'''<div class="banner banner-aviso">{V.icono("alerta", 22)}<div><b>La versión propuesta no corrige
+            partes.append(f'''<div class="banner banner-aviso">{V.icono("alerta", 20)}<div><b>La versión propuesta no corrige
 todo</b><p>{E(a.get("version_objetivo", ""))} no incluye la corrección de: {E(", ".join(p["no_cubiertos"][:8]))}.
 Valora una versión posterior antes de aprobar.</p></div></div>''')
 
@@ -858,13 +1023,13 @@ Valora una versión posterior antes de aprobar.</p></div></div>''')
 <dt>Estrategia</dt><dd>{E(a.get("estrategia", "—"))}</dd>
 {f"<dt>CVE principales</dt><dd class='mono peq'>{E(cubiertos)}</dd>" if cubiertos else ""}</dl>
 {f'<details><summary>Fuentes consultadas</summary><div><ul>{fuentes}</ul></div></details>' if fuentes else ""}''',
-                             "Qué ha entendido Claude", icono_nombre="robot")
+                             "Qué ha entendido Claude")
         cambios = "".join(self._tarjeta_cambio(p, x, abierto) for x in p["cambios"])
         principal = analisis + cambios
 
         # columna lateral: verificación, compatibilidad, aplicación, vulnerabilidades, registro
         lateral = [V.tarjeta(self._timeline(ver.get("pasos")) + self._deprecaciones(ver) + self._previas(p),
-                             "Verificación en copia", V.estado_verif(ver.get("estado")), icono_nombre="capas")]
+                             "Verificación en copia", V.estado_verif(ver.get("estado")))]
         if p.get("claude"):
             lateral.append(self._tarjeta_consumo(p))
         compat = []
@@ -873,13 +1038,13 @@ Valora una versión posterior antes de aprobar.</p></div></div>''')
                 if aviso not in compat:
                     compat.append(aviso)
         opciones = (p.get("compatibilidad") or {}).get("opciones") or {}
-        nombres_op = {"minima_segura": "Mínima segura", "ultima_misma_mayor": "Última de la misma versión mayor",
+        nombres_op = {"minima_segura": "Mínima segura", "ultima_misma_mayor": "Última de esta versión mayor",
                       "ultima": "Última estable", "ultima_misma_rama": "Última de la rama"}
         ops = "".join(f"<dt>{E(nombres_op.get(k, k))}</dt><dd class='mono'>{E(str(v))}</dd>" for k, v in opciones.items() if v)
-        lateral.append(V.tarjeta(("".join(f'<div class="callout">{V.icono("alerta", 17)}<div>{E(x)}</div></div>'
+        lateral.append(V.tarjeta(("".join(f'<div class="callout">{V.icono("alerta", 16)}<div>{E(x)}</div></div>'
                                           for x in compat) or '<p class="muted" style="margin:0">Sin avisos.</p>')
                                  + (f'<dl class="dl" style="margin-top:16px">{ops}</dl>' if ops else ""),
-                                 "Compatibilidad (automática)", icono_nombre="capas"))
+                                 "Compatibilidad (automática)"))
         if ap:
             r = ap.get("respaldo") or {}
             lateral.append(V.tarjeta(self._timeline(ap.get("pasos")) +
@@ -887,8 +1052,7 @@ Valora una versión posterior antes de aprobar.</p></div></div>''')
                                       f'<span class="mono">{E(r.get("carpeta", "—"))}</span>'
                                       f'{("<br>Imágenes: " + E(", ".join(r.get("imagenes", [])))) if r.get("imagenes") else ""}</p>'),
                                      "Aplicación", V.pill(ap.get("estado", ""), "ok" if ap.get("estado") == "aplicado"
-                                                          else "mal" if "fallo" in ap.get("estado", "") else "neutro"),
-                                     icono_nombre="play"))
+                                                          else "mal" if "fallo" in ap.get("estado", "") else "neutro")))
         vulns = "".join(f'''<tr><td data-v="{ORDEN_SEVERIDAD.get(h["severidad"], 0)}">{V.sev(h["severidad"])}</td>
 <td><span class="mono">{self._enlace_cve(h)}</span>{self._tags(h)}</td>
 <td class="num" data-v="{h.get("cvss") or 0}">{h.get("cvss") or "—"}</td></tr>'''
@@ -896,19 +1060,44 @@ Valora una versión posterior antes de aprobar.</p></div></div>''')
         lateral.append(V.tarjeta(f'<details><summary>Ver las {len(p["hallazgos"])} vulnerabilidades</summary><div>'
                                  f'<table><thead><tr>{V.th("Gravedad", "num")}{V.th("CVE")}{V.th("CVSS", "num", "num")}</tr></thead>'
                                  f'<tbody>{vulns}</tbody></table></div></details>',
-                                 "Vulnerabilidades que cubre", icono_nombre="alerta"))
+                                 "Vulnerabilidades que cubre"))
         registro = "".join(f'<li><div class="tl-i">{V.icono("punto", 12)}</div><div class="tl-c"><b>{E(r["evento"])}</b>'
-                           f'<p>{E(_hora(r["fecha"]))} · {E(r["por"])}</p></div></li>' for r in reversed(p["registro"]))
-        lateral.append(V.tarjeta(f'<ul class="tl">{registro}</ul>', "Registro (auditoría)", icono_nombre="reloj"))
+                           f'<p>{E(_hora(r["fecha"]))}, {E(r["por"])}</p></div></li>' for r in reversed(p["registro"]))
+        lateral.append(V.tarjeta(f'<ul class="tl">{registro}</ul>', "Registro (auditoría)"))
 
         partes.append(f'<div class="grid g2b"><div class="col">{principal}</div>'
                       f'<div class="col">{"".join(lateral)}</div></div>')
         titulo = f"{c['nombre']} {c['version']}" + (f" → {a['version_objetivo']}" if a.get("version_objetivo") else "")
-        sub = (f'{V.estado_plan(p["estado"])} &nbsp; {("App <b>" + E(c["app"]) + "</b> · ") if c.get("app") else ""}'
-               f'Plan {E(p["id"])} · {len(p["hallazgos"])} vulnerabilidades · '
-               f'creado el {E(_hora(p["creado"]))} · <a href="/correcciones">volver a correcciones</a>')
+        sub = (f'{V.estado_plan(p["estado"])}{("<span>App <b>" + E(c["app"]) + "</b></span>") if c.get("app") else ""}'
+               f'<span>{V.cuantos(len(p["hallazgos"]), "vulnerabilidad", "vulnerabilidades")}</span>'
+               f'<span>Creado el {E(_hora(p["creado"]))}</span><span>Plan {E(p["id"])}</span>')
         return self.envolver(titulo, "".join(partes), "/correcciones", ctx, subtitulo=sub,
-                             refrescar=4 if p["estado"] in TRANSITORIOS else 0)
+                             refrescar=4 if p["estado"] in TRANSITORIOS else 0, migas=[("Correcciones", "/correcciones")])
+
+    @staticmethod
+    def _ficheros(p, cambios: list) -> list[str]:
+        """Ficheros que tocan esos cambios (los verificados si los hay), sin repetir."""
+        por = (p.get("verificacion") or {}).get("por_cambio") or {}
+        return sorted({str(f) for c in cambios for f in (por.get(str(c["n"]), {}).get("ficheros") or c.get("ficheros") or [])})
+
+    def _resumen_aplicar(self, p, cambios: list) -> str:
+        riesgos = [V.RIESGO.get(c["riesgo_nivel"], (c["riesgo_nivel"],))[0].lower() for c in cambios]
+        return V.resumen_dialogo([
+            ("App", p["componente"].get("app") or ""),
+            ("Cambios", [f'{c["n"]}. {c["titulo"]} ({x})' for c, x in zip(cambios, riesgos)]),
+            ("Ficheros", self._ficheros(p, cambios), "mono"),
+            ("Antes", "Copia de seguridad de los ficheros y de las imágenes"),
+            ("Después", "Se comprueba que la web responde; si no, se restaura lo anterior sola")])
+
+    def _resumen_revertir(self, p) -> str:
+        c, ap = p["componente"], p.get("aplicacion") or {}
+        destino = (p.get("analisis") or {}).get("version_objetivo") or ""
+        return V.resumen_dialogo([
+            ("App", c.get("app") or ""), ("Componente", c["nombre"]),
+            ("Versión", f'{destino} → {c["version"]}' if destino else c["version"], "mono"),
+            ("Ficheros", self._ficheros(p, aprobados(p)), "mono"),
+            ("Copia", (ap.get("respaldo") or {}).get("carpeta") or "", "mono"),
+            ("Después", "Se vuelve a desplegar la versión anterior")])
 
     def _pasos(self, p):
         e = p["estado"]
@@ -929,11 +1118,11 @@ Valora una versión posterior antes de aprobar.</p></div></div>''')
                 return ""
             return "hecho" if i < idx else "actual" if i == idx else ""
         if e == "sin_cambios":
-            return V.tarjeta('<div class="pasos-plan">' + "".join(
-                f'<div class="paso {"hecho" if i == 0 else ""}"><div class="paso-c">{V.icono("check" if i == 0 else icono, 16)}</div>'
-                f'<b>{E(t)}</b><small>{E(sub)}</small></div>' for i, (t, sub, icono) in enumerate([
+            return '<ol class="pasos-plan">' + "".join(
+                f'<li class="paso {"hecho" if i == 0 else ""}">{V.icono("check" if i == 0 else icono, 18)}'
+                f'<b>{E(t)}</b><small>{E(sub)}</small></li>' for i, (t, sub, icono) in enumerate([
                     ("Análisis", "Claude no propone cambios", "robot"), ("Verificación", "Nada que verificar", "capas"),
-                    ("Tu decisión", "Nada que decidir", "candado"), ("Aplicación", "No hay cambios", "play")])) + "</div>")
+                    ("Tu decisión", "Nada que decidir", "candado"), ("Aplicación", "No hay cambios", "play")])) + "</ol>"
         decision = {"rechazado": "Rechazado", "obsoleto": "Ya no hace falta"}.get(e)
         datos = [("Análisis", "Claude propone cambios", "robot"),
                  ("Verificación", V.ESTADOS_VERIF.get(ver, ("En una copia",))[0] if ver else "En una copia", "capas"),
@@ -945,9 +1134,10 @@ Valora una versión posterior antes de aprobar.</p></div></div>''')
         html_ = []
         for i, (t, s, ic) in enumerate(datos):
             st = estado(i)
-            sim = V.icono("check", 16) if st == "hecho" else V.icono("x", 16) if st == "fallo" else V.icono(ic, 16)
-            html_.append(f'<div class="paso {st}"><div class="paso-c">{sim}</div><b>{E(t)}</b><small>{E(s)}</small></div>')
-        return V.tarjeta(f'<div class="pasos-plan">{"".join(html_)}</div>')
+            sim = V.icono({"hecho": "check", "fallo": "x"}.get(st, ic), 18)
+            act = ' aria-current="step"' if st == "actual" else ""
+            html_.append(f'<li class="paso {st}"{act}>{sim}<b>{E(t)}</b><small>{E(s)}</small></li>')
+        return f'<ol class="pasos-plan">{"".join(html_)}</ol>'
 
     def _tarjeta_cambio(self, p, c, abierto):
         ver = p.get("verificacion") or {}
@@ -955,8 +1145,8 @@ Valora una versión posterior antes de aprobar.</p></div></div>''')
         txt_v, tono_v = estado_verificacion_cambio(p, c)
         riesgo_t, riesgo_tono = V.RIESGO.get(c["riesgo_nivel"], (c["riesgo_nivel"], "neutro"))
         listas = "".join(
-            f'<div><h4>{t}</h4><ul>{"".join(f"<li>{E(x)}</li>" for x in c.get(k) or [])}</ul></div>'
-            if c.get(k) else f'<div><h4>{t}</h4><p class="muted peq" style="margin:0">Ninguna conocida</p></div>'
+            f'<div><h3>{t}</h3><ul>{"".join(f"<li>{E(x)}</li>" for x in c.get(k) or [])}</ul></div>'
+            if c.get(k) else f'<div><h3>{t}</h3><p class="muted">Ninguna conocida</p></div>'
             for t, k in (("Incompatibilidades", "breaking_changes"), ("Dependencias", "dependencias"),
                          ("Deprecaciones", "deprecaciones")))
         ficheros = vc.get("ficheros") or c.get("ficheros") or []
@@ -964,7 +1154,7 @@ Valora una versión posterior antes de aprobar.</p></div></div>''')
                            f' terminó con código {x["codigo"]}</div></div>' for x in vc.get("comandos", []))
         diff_final = vc.get("diff_final")
         diffs = (f'<details {"open" if not abierto else ""}><summary>{V.icono("fichero", 15)}Cambios en el código '
-                 f'({"verificados" if diff_final else "propuestos"}) · {len(ficheros)} fichero(s)</summary><div>'
+                 f'({"verificados" if diff_final else "propuestos"}) en {V.cuantos(len(ficheros), "fichero")}</summary><div>'
                  f'{V.diff(diff_final or c.get("diff") or "")}</div></details>')
         if diff_final and c.get("diff") and c.get("diff").strip() != diff_final.strip():
             diffs += (f'<details><summary>{V.icono("robot", 15)}Diff original propuesto por Claude</summary>'
@@ -974,7 +1164,7 @@ Valora una versión posterior antes de aprobar.</p></div></div>''')
             ok = c["decision"] == "aprobado"
             pie = (f'<div class="decidido {"ok" if ok else "no"}">{V.icono("check" if ok else "x", 17)}'
                    f'{"Aprobado" if ok else "Rechazado"}</div><span class="muted peq">por {E(c.get("decidido_por") or "")}'
-                   f' · {E(_hora(c.get("decidido_en")))}</span>')
+                   f' el {E(_hora(c.get("decidido_en")))}</span>')
         elif abierto:
             pie = (f'<span class="muted peq">Decide sobre este cambio por separado</span>'
                    f'<form method="post" action="/api/plan/{p["id"]}/decidir"><input type="hidden" name="n" value="{c["n"]}">'
@@ -982,16 +1172,15 @@ Valora una versión posterior antes de aprobar.</p></div></div>''')
                    f'{V.boton("Aprobar", "ok", "check", attrs="name=decision value=aprobado")}</form>')
         else:
             pie = '<span class="muted peq">Sin decisión</span>'
-        depende = (f'<span class="pill pill-neutro">Necesita el cambio {", ".join(map(str, c["depende_de"]))}</span>'
+        depende = (f'<span class="pill">Necesita el cambio {", ".join(map(str, c["depende_de"]))}</span>'
                    if c.get("depende_de") else "")
-        return f'''<section class="card cambio {clase}"><div class="cambio-h"><div><small>Cambio {c["n"]} de {len(p["cambios"])}</small>
-<h3>{E(c["titulo"])}</h3><div class="chips">{V.pill(V.TIPO_CAMBIO.get(c["tipo"], c["tipo"]), "info", False)}
-{V.pill(riesgo_t, riesgo_tono)}{V.pill(txt_v, tono_v)}{depende}</div></div></div>
-<div class="card-b"><div class="just"><div><h4>{V.icono("check", 14)}Qué arregla</h4><p>{E(c["que_arregla"])}</p></div>
-<div><h4>{V.icono("info", 14)}Por qué es correcto</h4><p>{E(c["por_que_es_correcto"])}</p></div>
-<div><h4>{V.icono("alerta", 14)}Riesgo</h4><p>{E(c["riesgo_detalle"])}</p></div></div>
+        return f'''<section class="card cambio {clase}"><div class="cambio-h"><small>Cambio {c["n"]} de {len(p["cambios"])}: {E(V.TIPO_CAMBIO.get(c["tipo"], c["tipo"]))}</small>
+<h2>{E(c["titulo"])}</h2><div class="chips">{V.pill(riesgo_t, riesgo_tono)}{V.pill(txt_v, tono_v)}{depende}</div></div>
+<div class="card-b"><div class="just"><div><h3>Qué arregla</h3><p>{E(c["que_arregla"])}</p></div>
+<div><h3>Por qué es correcto</h3><p>{E(c["por_que_es_correcto"])}</p></div>
+<div><h3>Riesgo</h3><p>{E(c["riesgo_detalle"])}</p></div></div>
+<div class="revertir"><h3>Cómo revertir</h3><p>{E(c["como_revertir"])}</p></div>
 <div class="compat">{listas}</div>
-<div class="revertir">{V.icono("deshacer", 17)}<div><b>Cómo revertir:</b> {E(c["como_revertir"])}</div></div>
 {comandos}{diffs}</div><div class="cambio-f">{pie}</div></section>'''
 
     @staticmethod
@@ -1013,7 +1202,7 @@ Valora una versión posterior antes de aprobar.</p></div></div>''')
         if not ver.get("deprecaciones"):
             return ""
         return ('<div style="margin-top:12px">' + "".join(
-            f'<div class="callout">{V.icono("alerta", 16)}<div class="peq">{E(d)}</div></div>'
+            f'<div class="callout">{V.icono("alerta", 16)}<div>{E(d)}</div></div>'
             for d in ver["deprecaciones"][:6]) + "</div>")
 
     def _previas(self, p):
@@ -1041,10 +1230,10 @@ Valora una versión posterior antes de aprobar.</p></div></div>''')
         if m["activo"]:
             estado = (f'<div class="estado-web"><div class="ew-i ew-off">{V.icono("power", 24)}</div><div>'
                       f'<b>La web está en modo mantenimiento</b><span class="muted">{E(m.get("motivo", ""))}</span>'
-                      f'<span class="muted peq">Desde {E(_hora(m.get("desde")))} · por {E(m.get("por", ""))}</span></div></div>')
+                      f'<span class="muted peq">Desde {E(_hora(m.get("desde")))} por {E(m.get("por", ""))}</span></div></div>')
             form = (f'<form method="post" action="/api/mantenimiento" data-confirmar="La web volverá a atender a los '
-                    f'visitantes con normalidad. Siguen abiertas {len(criticos)} vulnerabilidad(es) crítica(s)'
-                    f'{f", {explotadas} explotada(s) activamente" if explotadas else ""}." '
+                    f'visitantes con normalidad. Siguen sin corregir {V.cuantos(len(criticos), "vulnerabilidad crítica", "vulnerabilidades críticas")}'
+                    f'{f", {V.cuantos(explotadas, 'explotada')} activamente" if explotadas else ""}." '
                     f'data-titulo="Volver a poner la web en línea" data-boton="Poner en línea">'
                     f'<input type="hidden" name="accion" value="desactivar">{V.boton("Volver a poner en línea", "ok", "pulso")}</form>')
         else:
@@ -1052,36 +1241,36 @@ Valora una versión posterior antes de aprobar.</p></div></div>''')
                       f'<b>La web está en línea</b><span class="muted">Sirviendo con normalidad</span></div></div>')
             form = (f'<form method="post" action="/api/mantenimiento" data-confirmar="Todos los visitantes verán la página '
                     f'de mantenimiento (HTTP 503) hasta que la vuelvas a poner en línea. {afectadas} '
-                    f'Hay {len(criticos)} vulnerabilidad(es) crítica(s) abierta(s)'
-                    f'{f", {explotadas} explotada(s) activamente" if explotadas else ""}." data-titulo="Poner la web en '
+                    f'Sin corregir: {V.cuantos(len(criticos), "vulnerabilidad crítica", "vulnerabilidades críticas")}'
+                    f'{f", {V.cuantos(explotadas, 'explotada')} activamente" if explotadas else ""}." data-titulo="Poner la web en '
                     f'mantenimiento" data-boton="Activar mantenimiento" data-tono="btn-rojo">'
                     f'<input type="hidden" name="accion" value="activar">{V.boton("Poner en mantenimiento", "rojo", "power")}</form>')
         filas = "".join(
-            f'<tr><td data-v="{1 if h.get("kev") else 0}">{V.sev(h["severidad"])}</td>'
-            f'<td><span class="mono">{self._enlace_cve(h)}</span>{self._tags(h)}</td>'
-            f'<td data-v="{E(h["nombre"])}"><b>{E(h["nombre"])}</b> <span class="mono muted">{E(h["version"])}</span>'
-            f'{self._app_txt(h, ctx)}</td><td class="num" data-v="{h.get("cvss") or 0}">{h.get("cvss") or "—"}</td></tr>'
+            f'<tr><td data-l="Gravedad" data-v="{1 if h.get("kev") else 0}">{V.sev(h["severidad"])}</td>'
+            f'<td data-l="CVE"><span><span class="mono">{self._enlace_cve(h)}</span>{self._tags(h)}</span></td>'
+            f'<td data-l="Componente" data-v="{E(h["nombre"])}"><span><b>{E(h["nombre"])}</b> <span class="mono muted">{E(h["version"])}</span></span>'
+            f'{self._app_txt(h, ctx)}</td><td class="num" data-l="CVSS" data-v="{h.get("cvss") or 0}">{h.get("cvss") or "—"}</td></tr>'
             for h in criticos[:12])
-        tabla = (f'<div class="tabla"><table><thead><tr>{V.th("Gravedad", "num")}{V.th("CVE")}{V.th("Componente")}'
+        tabla = (f'<div class="tabla"><table class="apila"><thead><tr>{V.th("Gravedad", "num")}{V.th("CVE")}{V.th("Componente")}'
                  f'{V.th("CVSS", "num", "num")}</tr></thead><tbody>{filas}</tbody></table></div>')
         if len(criticos) > 12:
-            tabla += (f'<div class="mas">{V.boton(f"Ver las {len(criticos)} críticas", "secundario", "flecha", href="/vulnerabilidades?sev=CRITICA")}</div>')
+            tabla += (f'<div class="mas">{V.boton(f"Ver las {len(criticos)} críticas", "secundario", href="/vulnerabilidades?sev=CRITICA")}</div>')
         modo = self.v.cfg["mantenimiento"].get("modo", "manual")
         texto_modo, tono_modo = {"off": ("Desactivado", "neutro"), "manual": ("Manual: te avisa y tú decides", "info"),
                                  "auto": ("Automático ante críticas explotadas", "aviso")}.get(modo, (modo, "neutro"))
-        cuerpo = (V.tarjeta(f'<div class="fila-estado">{estado}{form}</div>', "Estado", icono_nombre="power")
+        cuerpo = (V.tarjeta(f'<div class="fila-estado">{estado}{form}</div>')
                   + '<div class="grid g2">'
                   + V.tarjeta(tabla if filas else V.vacio("No hay vulnerabilidades críticas abiertas"),
                               f"Vulnerabilidades críticas abiertas ({len(criticos)})",
-                              V.pill(f"{explotadas} explotada(s)", "mal") if explotadas else "", icono_nombre="alerta")
+                              V.pill(V.cuantos(explotadas, "explotada"), "mal", icono_nombre="alerta") if explotadas else "")
                   + V.tarjeta(f'<dl class="dl"><dt>Modo</dt><dd>{V.pill(texto_modo, tono_modo)}</dd>'
                               f'<dt>Alcance</dt><dd>{E(afectadas)}</dd></dl><p class="muted" style="margin-bottom:0">'
                               'El vigilante crea un fichero bandera en un volumen compartido con el servidor web; '
                               'nginx responde 503 con una página de mantenimiento mientras exista. No se para ni se toca '
-                              'ningún contenedor.</p>', "Cómo funciona", icono_nombre="info")
+                              'ningún contenedor.</p>', "Cómo funciona")
                   + "</div>")
         return self.envolver("Mantenimiento", cuerpo, "/mantenimiento", ctx,
-                             subtitulo="Cortar el acceso a la web mientras se corrige una vulnerabilidad crítica (afecta al servidor entero, no a una app)")
+                             subtitulo="Corta el acceso a la web mientras corriges algo crítico. Afecta al servidor entero, no a una app.")
 
 
 
@@ -1130,12 +1319,10 @@ def arrancar(vigilante, puerto: int, host: str | None = None, extension=None):
         def _bloqueado(self) -> bool:
             espera = limite.restante(self._ip())
             if espera:
-                cuerpo = f"Demasiados intentos. Prueba de nuevo en {espera} s.".encode()
-                self.send_response(429)
-                self.send_header("Retry-After", str(espera))
-                self.send_header("Content-Length", str(len(cuerpo)))
-                self.end_headers()
-                self.wfile.write(cuerpo)
+                self._extra = [("Retry-After", str(espera))]
+                self._enviar(429, V.pagina_acceso("Acceso bloqueado un momento",
+                             V.boton("Volver a intentarlo", "secundario", href="/entrar"),
+                             f"Demasiados intentos. Prueba de nuevo en {espera} s."))
                 return True
             return False
 
@@ -1161,7 +1348,7 @@ def arrancar(vigilante, puerto: int, host: str | None = None, extension=None):
                       'required autocomplete="new-password"><span class="ayuda">Al menos 12 caracteres.</span></label>'
                       '<label class="campo"><span>Repite la contraseña</span><input type="password" name="clave2" '
                       'minlength="12" required autocomplete="new-password"></label>'
-                      + V.boton("Crear la cuenta y entrar", "primario", "check") + '</form>')
+                      + V.boton("Crear la cuenta y entrar", "primario") + '</form>')
             self._enviar(200 if codigo == 201 else codigo, V.pagina_acceso(
                 "Crea tu cuenta", cuerpo, error,
                 "Es la única cuenta del panel. Solo quien tenga el código del log puede crearla."))
@@ -1173,7 +1360,7 @@ def arrancar(vigilante, puerto: int, host: str | None = None, extension=None):
                       'autocomplete="username"></label>'
                       '<label class="campo"><span>Contraseña</span><input type="password" name="clave" required '
                       'autocomplete="current-password"></label>'
-                      + V.boton("Entrar", "primario", "flecha") + '</form>')
+                      + V.boton("Entrar", "primario") + '</form>')
             self._enviar(codigo, V.pagina_acceso("Entrar", cuerpo, error))
 
         def _responder_ext(self, r):
@@ -1203,8 +1390,8 @@ def arrancar(vigilante, puerto: int, host: str | None = None, extension=None):
             self.wfile.write(datos)
 
         def _no_encontrado(self, ctx):
-            cuerpo = V.tarjeta(V.vacio("Esta página no existe.", "info") +
-                               f'<div style="text-align:center">{V.boton("Ir al resumen", "secundario", href="/")}</div>')
+            cuerpo = V.tarjeta(V.vacio("Esta página no existe.", "info",
+                                       V.boton("Ir a la vista general", "secundario", href="/")))
             self._enviar(404, panel.envolver("No encontrado", cuerpo, "", ctx))
 
         def do_GET(self):

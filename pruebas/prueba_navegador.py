@@ -82,14 +82,14 @@ with sync_playwright() as p:
     import glob, json
     pid = [json.load(open(f))["id"] for f in glob.glob(DIR + "/datos/planes/*.json")
            if json.load(open(f))["componente"]["nombre"] == "php"][0]
-    ok(pg.locator(f"a[href='/plan/{pid}']").count() == 1, "el plan de php aparece en Correcciones")
+    ok(pg.locator(f"a[href='/plan/{pid}']").count() >= 1, "el plan de php aparece en Correcciones")
     pg.goto(B + f"/plan/{pid}")
     url_plan = pg.url
     with pg.expect_navigation(): pg.locator("section.cambio").nth(0).locator("button[value=aprobado]").click()
     ok("Cambio 1: aprobado" in pg.inner_text(".toast"), "aprobar cambio 1 (toast)")
     with pg.expect_navigation(): pg.locator("section.cambio").nth(1).locator("button[value=rechazado]").click()
     ok("Cambio 2: rechazado" in pg.inner_text(".toast"), "rechazar cambio 2")
-    pg.click("text=Aplicar 1 aprobado(s)")
+    pg.click("text=Aplicar 1 cambio aprobado")
     ok(pg.is_visible("dialog#dlg"), "aparece el diálogo de confirmación")
     pg.screenshot(path="/tmp/caps/i-dialogo.png")
     with pg.expect_navigation(): pg.click("#dlg-ok")
