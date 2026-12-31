@@ -26,6 +26,10 @@ until you approve it.**
   <img src="assets/dashboard.png" alt="Patchwarden dashboard" width="900">
 </p>
 
+<p align="center">
+  <a href="https://patchwarden.vrtn.dev"><b>Browse the live demo</b></a> (static copy of the dashboard with made-up data)
+</p>
+
 ## What it does
 
 1. **Finds what you run.** It detects PHP, nginx, Java, Tomcat, Node and more, plus your
@@ -34,7 +38,7 @@ until you approve it.**
    endoflife.date**, and puts first what attackers are already exploiting.
 3. **Warns you.** In the web dashboard and, if you want, on Telegram, by webhook or by email.
    It can also put your site into **maintenance mode**.
-4. **Fixes on request.** Click *Resolver con Claude* (“Resolve with Claude”) and Claude prepares the changes. Each one
+4. **Fixes on request.** Click *Corregir con Claude* (“Fix with Claude”) and Claude prepares the changes. Each one
    explains what it fixes, why it is correct, how risky it is and how to undo it.
 5. **Tests before you decide.** Patchwarden applies the changes to a copy of your project and
    runs it in test containers.

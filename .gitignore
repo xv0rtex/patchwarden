@@ -3,3 +3,5 @@ __pycache__/
 .env
 vigilante-cve.zip
 .DS_Store
+CLAUDE.md
+Claude outputs/
